@@ -21,6 +21,7 @@ The text has three parts:
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -126,13 +127,43 @@ def features(targets: pd.DataFrame, earlier: pd.DataFrame, role: dict[str, str])
     return f
 
 
-def describe(item: pd.Series, model_input: dict, alerts: pd.DataFrame, role: dict[str, str]
-             ) -> tuple[str, dict, dict]:
-    """`alerts`: all alerts of the instance with copies removed, used only up to the window start."""
+class EarlierAlerts:
+    """The alerts of an instance that ended before the current window, copies counted once.
+
+    Filled only from the visible rows of each `item_input()`, in window order:
+    each call adds the visible alerts that ended since the previous window
+    start. Increments come in time order and `unique_conns` keeps the copy that
+    ended first, so a connection keeps its earliest visible copy.
+    """
+
+    def __init__(self) -> None:
+        self.rows = pd.DataFrame()
+        self.upto = float("-inf")
+
+    def update(self, visible: pd.DataFrame, window_start: float) -> pd.DataFrame:
+        if window_start < self.upto:
+            raise ValueError("items must come in window order")
+        new = unique_conns(visible[visible["alert"] & (visible["end_ts"] >= self.upto)
+                                   & (visible["end_ts"] < window_start)])
+        if len(self.rows):
+            new = new[~new["_key"].isin(self.rows["_key"])]
+        self.rows = pd.concat([self.rows, new], ignore_index=True) if len(self.rows) else new
+        self.upto = window_start
+        return self.rows
+
+
+def subnet_from_context(context: str) -> int:
+    found = re.search(r"\b10\.35\.(\d+)\.10\b", context)
+    if found is None:
+        raise ValueError("no start address 10.35.X.10 in the network context")
+    return int(found.group(1))
+
+
+def describe(item: pd.Series, model_input: dict, earlier: pd.DataFrame) -> tuple[str, dict, dict]:
+    """`earlier`: from `EarlierAlerts`, built only from visible rows."""
     conns = model_input["conns"]
+    role = roles(subnet_from_context(model_input["network_context"]))
     targets = unique_conns(conns[conns["uid"].isin(model_input["target_uids"])])
-    # Alerts that ended before the window are visible conns: the same as filtering model_input["conns"].
-    earlier = alerts[alerts["end_ts"] < item["window_start"]]
     first_alert_ts = earlier["end_ts"].min() if len(earlier) else None
     start = pd.to_datetime(item["window_start"], unit="s")
     lines = [(f"Window: {start:%Y-%m-%d %H:%M:%S} to +60 s (UTC). "
@@ -166,11 +197,11 @@ def main() -> None:
         done = {r["item_id"]: r for r in map(json.loads, OUT.read_text().splitlines())}
     for instance in names:
         conns = cl.load_conns(root, instance, build_dir)
-        alerts = unique_conns(conns[conns["alert"]])
-        role = roles(cl.subnet_id(conns))
-        for _, item in items[items["instance"] == instance].iterrows():
+        earlier = EarlierAlerts()
+        for _, item in items[items["instance"] == instance].sort_values("window_start").iterrows():
             model_input = cl.item_input(item, conns)
-            text, feats, ports = describe(item, model_input, alerts, role)
+            rows = earlier.update(model_input["conns"], item["window_start"])
+            text, feats, ports = describe(item, model_input, rows)
             done[item["item_id"]] = {"item_id": item["item_id"], "instance": instance,
                                      "split": split[instance], "context": model_input["network_context"],
                                      "text": text, "features": feats, "ports": ports}

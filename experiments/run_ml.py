@@ -28,6 +28,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import track
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import GroupKFold
 from sklearn.multioutput import MultiOutputClassifier
@@ -103,6 +104,7 @@ def save(name: str, split: str, predictions: dict[str, set]) -> None:
     out = BUILD / "runs" / f"ml-{name}-{split}"
     out.mkdir(parents=True, exist_ok=True)
     cl.save_predictions(predictions, out / "predictions.csv")
+    track.log_run(out, split, params={"method": "ml", "model": name, "split": split}, tags=track.snapshot())
     if split == "dev":
         r = cl.score(predictions, cl.load_items("dev"))
         print(f"ml-{name} dev (out-of-fold): window micro F1 {r['micro']['f1']:.3f}, "
@@ -111,7 +113,10 @@ def save(name: str, split: str, predictions: dict[str, set]) -> None:
 
 
 def main() -> None:
-    rows = [json.loads(line) for line in (BUILD / "items.jsonl").read_text().splitlines()]
+    current = set(cl.load_items()["item_id"])
+    rows = [r for r in map(json.loads, (BUILD / "items.jsonl").read_text().splitlines()) if r["item_id"] in current]
+    if len(rows) != len(current):
+        raise ValueError("items.jsonl lacks items of items.csv: run prepare.py")
     truth = cl.load_items().set_index("item_id")["techniques"]
     names = sorted(rows[0]["features"])
     frame = pd.DataFrame([{**r["features"], "item_id": r["item_id"], "instance": r["instance"],

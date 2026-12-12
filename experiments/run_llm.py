@@ -22,7 +22,6 @@ import argparse
 import hashlib
 import json
 import re
-import subprocess
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -30,6 +29,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import track
 
 from nids2ttpbench import casinolimit as cl
 
@@ -120,12 +120,6 @@ def cached_embeddings(name: str, texts: list[str]) -> np.ndarray:
     return v
 
 
-def snapshot() -> dict[str, str]:
-    """Hashes of the benchmark files and the prepared input that a run used."""
-    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest()[:16]
-            for p in (cl.ITEMS_CSV, cl.SPLIT_CSV, ITEMS_JSONL)}
-
-
 def build_prompts(items: list[dict], mode: str, k: int) -> dict[str, str]:
     """Return the user prompt of each item."""
     prompts = {}
@@ -170,7 +164,12 @@ _ITEMS: list[dict] = []
 
 def all_items() -> list[dict]:
     if not _ITEMS:
-        _ITEMS.extend(json.loads(line) for line in ITEMS_JSONL.read_text().splitlines())
+        # items.jsonl may hold more items than items.csv (prepared before the cap): keep only items.
+        current = set(cl.load_items()["item_id"])
+        rows = [json.loads(line) for line in ITEMS_JSONL.read_text().splitlines()]
+        _ITEMS.extend(r for r in rows if r["item_id"] in current)
+        if len(_ITEMS) != len(current):
+            raise ValueError(f"{ITEMS_JSONL} lacks {len(current) - len(_ITEMS)} items: run prepare.py")
     return _ITEMS
 
 
@@ -181,18 +180,22 @@ def ask(model: str, url: str, key: str | None, prompt: str, think, num_ctx: int)
     if think is not None:
         body["think"] = think
     began = time.time()
-    for attempt in range(4):
+    for attempt in range(6):
+        started = time.time()
         try:
             out = post(f"{url}/api/chat", body, key)
             break
         except (OSError, ValueError) as error:  # HTTP errors, timeouts, rate limits: retry, then record
-            if attempt == 3:
-                return {"error": repr(error), "seconds": time.time() - began}
-            time.sleep(10 * (attempt + 1))
+            if attempt == 5:
+                # A failed item is not reused on resume: rerunning the same command retries it.
+                return {"error": repr(error), "seconds": time.time() - began, "started": began}
+            # Ollama cloud answers HTTP 429 when too many requests run at once: wait longer.
+            time.sleep((30 if "429" in repr(error) else 10) * (attempt + 1))
     content = out["message"].get("content", "")
     techniques = parse_techniques(content)
     techniques = sorted({m for t in techniques for m in TECHNIQUE_ID.findall(str(t))})
-    return {"techniques": techniques, "content": content, "seconds": time.time() - began,
+    return {"techniques": techniques, "content": content, "seconds": time.time() - started,
+            "started": started,
             "prompt_tokens": out.get("prompt_eval_count"), "output_tokens": out.get("eval_count")}
 
 
@@ -264,18 +267,23 @@ def main() -> None:
     kept = [r for i, r in done.items() if i in prompts]
     errors = sum("error" in r for r in kept)
     seconds = [r["seconds"] for r in kept]
-    commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], check=True, capture_output=True, text=True,
-                            cwd=ROOT).stdout.strip()
     meta = {"model": args.model, "backend": args.backend, "mode": args.mode, "k": args.k,
             "split": args.split, "think": args.think, "num_ctx": args.num_ctx, "workers": args.workers,
             "items": len(items), "errors": errors, "wall_seconds_this_call": time.time() - began,
             "mean_seconds_per_item": float(np.mean(seconds)) if seconds else None,
-            "settings_hash": settings_hash, "snapshot": snapshot(), "git_commit": commit,
+            "settings_hash": settings_hash, "snapshot": track.snapshot(),
             "date": time.strftime("%Y-%m-%d %H:%M")}
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
     # Always score on all items of the split (missing = empty), like scripts/score.py and report.py.
     result = cl.score(predictions, cl.load_items(args.split))
     partial = " (partial run: missing items count as empty)" if args.limit else ""
+    truth = cl.load_items().set_index("item_id")["techniques"]
+    traces = [{**r, "model": args.model, "truth": truth[i],
+               "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompts[i]}]}
+              for i, r in done.items() if i in prompts]
+    track.log_run(out, args.split, params={k: v for k, v in settings.items() if k not in ("system", "schema")}
+                  | {"split": args.split, "workers": args.workers, "method": "llm"},
+                  tags={"settings_hash": settings_hash} | meta["snapshot"], traces=traces)
     print(f"{name}{partial}: errors {errors}, window micro F1 {result['micro']['f1']:.3f}, "
           f"exact {result['exact_match']:.3f}, macro F1 {result['macro_f1']:.3f}; "
           f"incident micro F1 {result['incident']['micro']['f1']:.3f}, "
