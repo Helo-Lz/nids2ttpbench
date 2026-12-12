@@ -12,3 +12,7 @@ wheels/
 # Local config and built files
 config.toml
 build/
+
+# MLflow: default artifact folder of the experiment runs, and a stray default store
+mlruns/
+mlflow.db
