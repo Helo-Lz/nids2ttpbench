@@ -225,6 +225,7 @@ def main() -> None:
     parser.add_argument("--name", help="Run name; default model-mode-split")
     args = parser.parse_args()
 
+    launch = track.snapshot()
     think = {"true": True, "false": False}.get(args.think, args.think)
     key = read_key(args.key_file) if args.backend == "cloud" else None
     url = CLOUD_URL if args.backend == "cloud" else LOCAL_URL
@@ -271,9 +272,12 @@ def main() -> None:
             "split": args.split, "think": args.think, "num_ctx": args.num_ctx, "workers": args.workers,
             "items": len(items), "errors": errors, "wall_seconds_this_call": time.time() - began,
             "mean_seconds_per_item": float(np.mean(seconds)) if seconds else None,
-            "settings_hash": settings_hash, "snapshot": track.snapshot(),
+            "settings_hash": settings_hash, "snapshot": launch, "item_ids_hash": sha(" ".join(prompts)),
             "date": time.strftime("%Y-%m-%d %H:%M")}
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
+    changed = {k for k, v in track.snapshot().items() if k != "git_commit" and launch[k] != v}
+    if changed:
+        raise SystemExit(f"{sorted(changed)} changed during the run: rerun the same command to rescore")
     # Always score on all items of the split (missing = empty), like scripts/score.py and report.py.
     result = cl.score(predictions, cl.load_items(args.split))
     partial = " (partial run: missing items count as empty)" if args.limit else ""

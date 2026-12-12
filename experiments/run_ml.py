@@ -1,7 +1,7 @@
 """Classic ML baselines on the item features of experiments/prepare.py.
 
 Usage:
-    uv run experiments/run_ml.py
+    uv run experiments/run_ml.py [--split dev|test] [--models majority port tree forest knn]
 
 Models:
 - `majority` and `port`: the trivial baselines of scripts/baselines.py,
@@ -16,12 +16,14 @@ Multi-label models (one output per parent technique of the dev truth):
 Every model predicts the techniques with probability >= 0.5, and the most
 probable one if none passes: every item has at least one true technique.
 
-Dev scores are out-of-fold: 5 folds grouped by instance, so an item is never
-predicted by a model that saw its own incident. Test predictions come from a
-model trained on all dev items. Writes
+Dev scores (default) are out-of-fold: 5 folds grouped by instance, so an item
+is never predicted by a model that saw its own incident. `--split test`
+trains on all dev items and predicts test: run it only for the final, frozen
+models. Writes
 `build/experiments/runs/ml-<model>-<split>/predictions.csv`.
 """
 
+import argparse
 import json
 from collections import Counter
 from pathlib import Path
@@ -113,6 +115,11 @@ def save(name: str, split: str, predictions: dict[str, set]) -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--split", choices=["dev", "test"], default="dev",
+                        help="test: train on all dev and predict test. Only for the final, frozen models.")
+    parser.add_argument("--models", nargs="+", default=["majority", "port", "tree", "forest", "knn"])
+    args = parser.parse_args()
     current = set(cl.load_items()["item_id"])
     rows = [r for r in map(json.loads, (BUILD / "items.jsonl").read_text().splitlines()) if r["item_id"] in current]
     if len(rows) != len(current):
@@ -130,22 +137,25 @@ def main() -> None:
     x_dev, x_test = dev[names].to_numpy(float), test[names].to_numpy(float)
     folds = list(GroupKFold(n_splits=5).split(x_dev, y_dev, dev["instance"]))
 
-    for name in ("majority", "port"):
-        oof = {}
-        for train, held in folds:
-            oof.update(simple_predictions(name, [dev_rows[i] for i in train], [dev_rows[i] for i in held],
-                                          truth))
-        save(name, "dev", oof)
-        save(name, "test", simple_predictions(name, dev_rows, test_rows, truth))
-
-    for name in ("tree", "forest", "knn"):
-        oof = np.zeros((len(dev), len(labels)))
-        for train, held in folds:
-            model = make_model(name).fit(x_dev[train], y_dev[train])
-            oof[held] = probabilities(model, x_dev[held], len(labels))
-        model = make_model(name).fit(x_dev, y_dev)
-        save(name, "dev", dict(zip(dev["item_id"], to_sets(oof, labels))))
-        save(name, "test", dict(zip(test["item_id"], to_sets(probabilities(model, x_test, len(labels)), labels))))
+    for name in args.models:
+        if name in ("majority", "port") and args.split == "dev":
+            oof = {}
+            for train, held in folds:
+                oof.update(simple_predictions(name, [dev_rows[i] for i in train],
+                                              [dev_rows[i] for i in held], truth))
+            save(name, "dev", oof)
+        elif name in ("majority", "port"):
+            save(name, "test", simple_predictions(name, dev_rows, test_rows, truth))
+        elif args.split == "dev":
+            oof = np.zeros((len(dev), len(labels)))
+            for train, held in folds:
+                model = make_model(name).fit(x_dev[train], y_dev[train])
+                oof[held] = probabilities(model, x_dev[held], len(labels))
+            save(name, "dev", dict(zip(dev["item_id"], to_sets(oof, labels))))
+        else:
+            model = make_model(name).fit(x_dev, y_dev)
+            save(name, "test", dict(zip(test["item_id"], to_sets(probabilities(model, x_test, len(labels)),
+                                                                  labels))))
 
 
 if __name__ == "__main__":
