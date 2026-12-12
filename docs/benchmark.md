@@ -5,8 +5,11 @@ connections as alerts. For each time window that contains alerts, give the
 MITRE ATT&CK techniques that the alerts show.
 
 The benchmark assumes **perfect alerts**. Every connection that carries a
-technique label in CasinoLimit is an alert, and no other connection is. The
-model may only use what a NIDS would have logged **up to the decision time**.
+technique label in CasinoLimit's `labelled_flows`, after the corrections, is
+an alert, and no other connection is. The benchmark adds no labels of its
+own. All other conns are unlabelled context: a pipeline may use them, for
+example in retrieval or in agent tools, but they are never alerts. The model
+may only use what a NIDS would have logged **up to the decision time**.
 
 ## Items
 
@@ -43,32 +46,34 @@ The rule (`casinolimit.make_split`):
      items in test;
    - test has 25-35% of all items.
 
-The split was made on 2026-12-12 from the 915 items of that day
-(`items.csv` with the SSH links). **Seed 23** was the first seed to pass.
-The result:
+The split was made on 2026-12-12 from the 469 items of that day. **Seed
+382** was the first seed to pass. The result:
 
 | Technique | Items dev | Items test | Instances dev | Instances test |
 | --- | ---: | ---: | ---: | ---: |
-| T1021 | 301 | 119 | 48 | 18 |
-| T1046 | 243 | 70 | 33 | 15 |
-| T1078 | 79 | 26 | 31 | 11 |
-| T1082 | 45 | 18 | 26 | 10 |
-| T1125 | 31 | 17 | 3 | 3 |
-| T1570 | 29 | 7 | 11 | 3 |
-| T1572 | 22 | 7 | 8 | 4 |
-| T1011 | 18 | 7 | 4 | 2 |
-| T1110 | 11 | 5 | 3 | 2 |
+| T1046 | 223 | 90 | 36 | 12 |
+| T1082 | 44 | 19 | 26 | 10 |
+| T1125 | 37 | 11 | 4 | 2 |
 | T1016 | 10 | 4 | 6 | 4 |
-| T1105 | 9 | 3 | 3 | 3 |
-| T1018 | 1 | 4 | 1 | 3 |
-| T1550 | 1 | 0 | 1 | 0 |
-| T1219 | 1 | 0 | 1 | 0 |
-| T1518 | 1 | 0 | 1 | 0 |
-| T1068 | 0 | 1 | 0 | 1 |
-| **All items** | **675** | **240** | 63 of 98 | 21 of 42 |
+| T1105 | 9 | 2 | 3 | 2 |
+| T1572 | 7 | 3 | 3 | 2 |
+| T1018 | 3 | 2 | 3 | 1 |
+| T1021 | 3 | 1 | 1 | 1 |
+| T1570 | 1 | 2 | 1 | 1 |
+| T1068 | 1 | 0 | 1 | 0 |
+| T1011 | 1 | 0 | 1 | 0 |
+| T1078 | 1 | 0 | 1 | 0 |
+| T1518 | 0 | 1 | 0 | 1 |
+| T1219 | 0 | 1 | 0 | 1 |
+| **All items** | **336** | **133** | 47 of 98 | 19 of 42 |
 
 The last row counts the instances that have items, out of all instances on
 that side.
+
+The split was drawn twice on the same day, before any experiment. The first
+split (seed 23) was made on 915 items that included labels from SSH links in
+the audit logs. When those labels were removed, the split was redrawn with
+the same rule.
 
 ## What the model may see
 
@@ -95,8 +100,8 @@ The pipeline may also use:
 - From `labelled_flows`: the `proctitles` and `labels` columns. The input
   does not use these flows at all: they are only the source of the truth.
 - Host data: `syslogs` (auditd), the Manatee `cache` and `output` (system
-  labels, relations, validations, `steps.csv`), and
-  `benchmark/casinolimit/ssh_links.csv`, which is made from them.
+  labels, relations, validations, `steps.csv`). The benchmark does not use
+  them.
 - The scenario: the CasinoLimit paper, the challenge description, and
   anything about the attack path, credentials or vulnerabilities.
 - Anything about **test** instances, for tuning prompts, settings or models.
@@ -104,17 +109,51 @@ The pipeline may also use:
 
 ## Scoring
 
+The goal is to characterize an incident: which ATT&CK techniques the
+alerts of an incident show. In CasinoLimit, one instance is one incident
+(one team's attack). The model answers per item (window), and the benchmark
+scores at two levels.
+
 `casinolimit.score(predictions, items)` takes a set of technique IDs per
 `item_id`. An item without a prediction counts as an empty prediction. It
-returns:
+returns these metrics per **window** (top-level keys) and per **incident**
+(key `incident`):
 - the exact match rate (the predicted set equals the true set);
-- micro precision, recall and F1 over all (item, technique) pairs;
+- micro precision, recall and F1 over all (item or incident, technique)
+  pairs;
 - per-technique precision, recall and F1, and the macro F1 over the
   techniques that occur in the truth.
+
+For the incident level, the predicted set of an instance is the union of the
+predictions of its items, and the true set is the union of their truths.
+A technique predicted in one window and missed in another is therefore right
+at the incident level. A wrong technique in any window is a false positive
+of the incident.
 
 The macro F1 includes the techniques with a single item (see "Known
 limits"). In the macro F1 each of them weighs as much as T1021, so read it
 together with the per-technique scores.
+
+## Baselines
+
+`scripts/baselines.py` writes the predictions of two trivial baselines,
+learned on dev (2026-12-12, 469 items, split seed 382):
+- `majority`: every item gets the most common dev truth, `{T1046}`.
+- `port`: each target alert votes with its protocol and destination port;
+  a (proto, port) pair predicts the techniques of at least half of its dev
+  alerts.
+
+Test scores (133 windows, 19 incidents):
+
+| Baseline | Window micro F1 | Window exact | Window macro F1 | Incident micro F1 | Incident macro F1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| majority | 0.669 | 0.662 | 0.073 | 0.429 | 0.070 |
+| port | 0.696 | 0.692 | 0.165 | 0.533 | 0.161 |
+
+A method must beat these numbers to show that it understands the traffic:
+predicting T1046 everywhere already gives a window micro F1 of 0.67. The
+dev scores of `port` are in-sample (it learns from all dev instances), so
+compare methods on dev only with out-of-fold versions.
 
 ## How the truth is made
 
@@ -139,25 +178,14 @@ together with the per-technique scores.
    record, and the record must start within 1 s of the conn's lifetime. ICMP
    matches on addresses only. A conn gets the union of the labels of its
    records.
-4. `label_ssh_conns` adds the labels of `ssh` commands. CasinoLimit links
-   almost no `ssh` command to its flows: Manatee made no relation for plain
-   SSH logins. `scripts/link_ssh.py` finds them in the host data and writes
-   `benchmark/casinolimit/ssh_links.csv`:
-   - it takes every labelled audit event of an `ssh` process (cache and
-     system labels), with its host and pid;
-   - it finds the `connect()` calls of that pid in the raw `audit.log`, from
-     10 s before to 60 s after the event. The audit log gives the exact
-     destination and time;
-   - it drops destinations on the host itself (`127.0.0.53` for DNS, the
-     local end of `-L` forwards).
 
-   The build then gives the techniques of the process to the Zeek conn from
-   one of the host's own addresses to that destination, starting within 1 s
-   of the `connect()`. All techniques of the process are kept, for example
-   T1021 and T1572 for `ssh -L`. A link gives labels only if exactly one
-   connection (one 5-tuple, possibly seen by several sensors) matches. A
-   process without such a `connect()`, or with more than one candidate
-   connection, gives no label: its traffic stays unlabelled.
+The truth uses no other source. Labels from the host data were tried and
+dropped, so that the alerts are exactly CasinoLimit's labelled flows:
+- Manatee relations select by destination, port and time, so applying them
+  to Zeek also labels concurrent scan probes.
+- Linking labelled `ssh` processes to their `connect()` calls in the audit
+  log found many SSH sessions that CasinoLimit did not label. It was removed
+  on 2026-12-12 (the code is in git commit `bfaf907`).
 
 ## Known limits
 
@@ -165,29 +193,39 @@ together with the per-technique scores.
   its flows with a query on source, destination and time. Some techniques are
   only visible in the command line (a login with `curl`, a small download).
 - **T1595.** The automatic rule labels nmap with T1046 and also with T1595
-  (Active Scanning, marked as doubtful). In the 24 instances checked so far,
-  T1595 never reaches the flows. If it does in other instances, the benchmark
-  keeps it as it is.
-- **Two techniques dominate.** Most alerts are nmap probes, and a window
-  during a scan can have thousands of alerts. Of the 915 items, 313 contain
-  T1046 and 420 contain T1021 (SSH sessions, often with T1078). Several
-  techniques have fewer than 20 items. Report per-technique scores, not only
+  (Active Scanning, marked as doubtful). T1595 reaches the flows in no
+  instance, so no item has it.
+- **One technique dominates.** Most alerts are nmap probes, and a window
+  during a scan can have thousands of alerts. Of the 469 items, 313 contain
+  T1046. The next are T1082 (63 items) and T1125 (48). The other 11
+  techniques have 14 items or fewer. Report per-technique scores, not only
   micro scores.
 - **Copies.** A connection between two monitored hosts appears once per
   sensor that saw it, so `n_alerts` counts copies.
-- **Unlabelled attack traffic.** Traffic whose command was not linked to
-  flows, such as the sshuttle tunnel of issue 9, is not an alert. The
-  benchmark adds labels only where the link from command to connection is
-  certain.
+- **Unlabelled attack traffic.** CasinoLimit did not link every attack
+  command to its flows. Most plain SSH logins between the hosts, for
+  example, have no flow label, because Manatee made no relation for them.
+  Such traffic is in the conns the model sees, with `alert = 0`, and no item
+  asks about it. The sshuttle tunnel of issue 9 is another example.
 - **Teams in both splits.** 15 teams got a fresh instance during the
   event, so some teams played several instances. CasinoLimit does not
   publish which team played which instance, and the network data does not
-  show it: in all 84 instances with items, the long SSH sessions come from
-  the same two gateway addresses. So one team can be in dev and in test.
-- **Techniques in one instance.** T1550, T1219 and T1518 occur only in dev,
-  and T1068 only in test, each in one item. No split can put them on both
-  sides. They stay in the scoring.
-- **Small test sets.** T1011, T1110, T1105 and T1018 have only 2-3 test
-  instances and 3-7 test items. Their test scores rest on very few events.
-- **Late alerts for long sessions.** An SSH session becomes visible, and an
-  alert, only when it ends. In lumieres, one `ssh -L` session lasts 7,549 s.
+  show it: in every instance checked, the long SSH sessions come from the
+  same two gateway addresses. So one team can be in dev and in test.
+- **Techniques in one instance.** T1068, T1011 and T1078 occur only in dev,
+  and T1518 and T1219 only in test, each in one item. No split can put them
+  on both sides. They stay in the scoring.
+- **Small test sets.** T1021, T1570, T1018, T1105 and T1572 have only 1-2
+  test instances and 1-3 test items. Their test scores rest on very few
+  events.
+- **Long sessions labelled as scans (not corrected).** In 6 instances
+  (brillant, epique, intrepide, invention, vaillant, vortex), SSH sessions
+  between the hosts that last up to 8.5 h carry T1046 in `labelled_flows`.
+  In grandiose, a 5.8 h HTTP session to meetingcam carries T1018. They are
+  probably caught by the time and destination query of a concurrent nmap
+  or ping command, like issue 9. 13 items contain such alerts, and 8 items
+  have no other alerts. They have not been checked against the host logs
+  yet, so they are not in `label_corrections.csv`.
+- **Late alerts for long connections.** A conn becomes visible, and an
+  alert, only when it ends. Some alerts are sessions of several hours, such
+  as those above.

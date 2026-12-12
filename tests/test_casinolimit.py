@@ -1,4 +1,6 @@
+import tempfile
 import unittest
+from pathlib import Path
 
 import pandas as pd
 
@@ -155,67 +157,6 @@ class TestItemsAndVisibility(unittest.TestCase):
         self.assertFalse(visible["alert"].any())
 
 
-class TestParseSshConnects(unittest.TestCase):
-    def test_syscall_and_sockaddr_pair_in_any_order_and_other_processes_are_skipped(self):
-        # auditd writes the lines of one event in no fixed order; repeated lines are common.
-        lines = [
-            b'type=SOCKADDR msg=audit(100.5:7): saddr=02 SADDR={ saddr_fam=inet laddr=10.35.1.20 lport=22 }\n',
-            b'type=SYSCALL msg=audit(100.5:7): arch=c000003e syscall=42 success=yes pid=55 comm="ssh"\n',
-            b'type=SYSCALL msg=audit(100.5:7): arch=c000003e syscall=42 success=yes pid=55 comm="ssh"\n',
-            b'type=SYSCALL msg=audit(101.0:8): arch=c000003e syscall=42 success=yes pid=66 comm="ssh"\n',
-            b'type=SOCKADDR msg=audit(101.0:8): saddr=02 SADDR={ saddr_fam=inet laddr=10.35.1.11 lport=22 }\n',
-            b'type=SYSCALL msg=audit(102.0:9): arch=c000003e syscall=42 success=yes pid=55 comm="curl"\n',
-            b'type=SOCKADDR msg=audit(102.0:9): saddr=02 SADDR={ saddr_fam=inet laddr=1.2.3.4 lport=80 }\n',
-        ]
-        self.assertEqual(cl.parse_ssh_connects(lines, {"55"}), [("55", 100.5, "10.35.1.20", 22)])
-
-
-class TestSshLinks(unittest.TestCase):
-    def events(self):
-        return pd.DataFrame({"instance": "x", "host": "start", "pid": ["1", "1", "2"],
-                             "event_ts": [T0, T0, T0], "event_uid": ["e1", "e1", "e2"],
-                             "technique": ["T1021", "T1078", "T1021"]})
-
-    def test_loopback_and_late_connects_give_no_link(self):
-        # pid 1: DNS lookup over loopback, then the SSH server; a connect 2 h later is pid reuse.
-        connects = pd.DataFrame({"instance": "x", "host": "start", "pid": ["1", "1", "1", "2"],
-                                 "connect_ts": [T0 + 0.01, T0 + 0.02, T0 + 7200, T0 + 1],
-                                 "dst_ip": ["127.0.0.53", "10.35.7.20", "10.35.7.11", "127.0.0.1"],
-                                 "dst_port": [53, 22, 22, 8080]})
-        links, status = cl.select_ssh_links(self.events(), connects)
-        self.assertEqual(sorted(links["technique"]), ["T1021", "T1078"])
-        self.assertEqual(set(links["dst_ip"]), {"10.35.7.20"})
-        self.assertEqual(status.to_dict(), {("x", "start", "1"): "linked",
-                                            ("x", "start", "2"): "loopback only"})
-
-    def link(self, **kw):
-        base = {"instance": "x", "host": "start", "pid": "1", "connect_ts": T0, "dst_ip": "10.35.7.20",
-                "dst_port": 22, "technique": "T1021", "event_uids": "e1"}
-        return pd.DataFrame([base | kw])
-
-    def test_copies_on_two_sensors_are_one_certain_link(self):
-        conns = zeek(("start", "C1", T0 + 0.005, 40.0, "tcp", "10.35.7.10", 5000, "10.35.7.20", 22),
-                     ("bastion", "C2", T0 + 0.006, 40.0, "tcp", "10.35.7.10", 5000, "10.35.7.20", 22))
-        alerts, status = cl.label_ssh_conns(conns, self.link())
-        self.assertEqual(sorted(alerts["uid"]), ["C1", "C2"])
-        self.assertEqual(status.tolist(), ["linked"])
-
-    def test_two_connections_in_the_window_give_no_label(self):
-        # Another SSH connection from the same host at the same time: we cannot tell which one.
-        conns = zeek(("start", "C1", T0 + 0.005, 40.0, "tcp", "10.35.7.10", 5000, "10.35.7.20", 22),
-                     ("start", "C2", T0 + 0.300, 40.0, "tcp", "10.35.7.10", 5001, "10.35.7.20", 22))
-        alerts, status = cl.label_ssh_conns(conns, self.link())
-        self.assertTrue(alerts.empty)
-        self.assertEqual(status.tolist(), ["ambiguous"])
-
-    def test_merge_keeps_the_union_of_techniques(self):
-        a = pd.DataFrame({"sensor": ["start"], "uid": ["C1"], "ts": [T0], "end_ts": [T0 + 1],
-                          "techniques": ["T1046"], "event_uids": ["e9"]})
-        b = a.assign(techniques="T1021;T1078", event_uids="e1")
-        merged = cl.merge_alerts(a, b)
-        self.assertEqual(merged.loc[0, "techniques"], "T1021;T1046;T1078")
-
-
 class TestSubnetId(unittest.TestCase):
     def test_found_without_the_start_sensor(self):
         # harmonie has no start.csv; scanned addresses of another subnet must not win.
@@ -226,13 +167,38 @@ class TestSubnetId(unittest.TestCase):
 
 class TestScore(unittest.TestCase):
     def test_sub_techniques_count_as_parent_and_missing_items_are_empty(self):
-        items = pd.DataFrame({"item_id": ["a", "b"], "techniques": ["T1016", "T1046;T1595"]})
+        items = pd.DataFrame({"item_id": ["a", "b"], "instance": ["x", "y"],
+                              "techniques": ["T1016", "T1046;T1595"]})
         result = cl.score({"a": {"T1016.001"}}, items)
         self.assertEqual(result["exact_match"], 0.5)
         self.assertEqual(result["per_technique"]["T1016"]["f1"], 1.0)
         self.assertEqual(result["per_technique"]["T1046"]["recall"], 0.0)
         self.assertAlmostEqual(result["macro_f1"], 1 / 3)
 
+    def test_incident_score_takes_the_union_over_the_windows_of_an_instance(self):
+        # Window b misses T1046, but window a of the same incident predicted it:
+        # wrong per window, right per incident. Instance y is a second incident.
+        items = pd.DataFrame({"item_id": ["a", "b", "c"], "instance": ["x", "x", "y"],
+                              "techniques": ["T1016", "T1046", "T1021"]})
+        result = cl.score({"a": {"T1016", "T1046"}, "b": set(), "c": {"T1078"}}, items)
+        self.assertEqual(result["exact_match"], 0.0)
+        self.assertEqual(result["incident"]["items"], 2)
+        self.assertEqual(result["incident"]["exact_match"], 0.5)
+        self.assertEqual(result["incident"]["per_technique"]["T1046"]["f1"], 1.0)
+        self.assertEqual(result["incident"]["micro"]["recall"], 2 / 3)
+
+
+
+class TestPredictionsFile(unittest.TestCase):
+    def test_round_trip_keeps_empty_predictions_and_unknown_items_fail(self):
+        # An empty set must come back as an empty set, not as {"nan"} or {""}.
+        items = pd.DataFrame({"item_id": ["a", "b"]})
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "p.csv"
+            cl.save_predictions({"a": {"T1046", "T1016"}, "b": set()}, path)
+            self.assertEqual(cl.load_predictions(path, items), {"a": {"T1016", "T1046"}, "b": set()})
+            with self.assertRaises(ValueError):
+                cl.load_predictions(path, items[items["item_id"] == "a"])
 
 if __name__ == "__main__":
     unittest.main()

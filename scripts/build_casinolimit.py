@@ -6,9 +6,8 @@ Usage:
 
 Paths come from the config file (`config.example.toml`). For each instance,
 it writes `<build_dir>/<instance>_alerts.csv` (the labelled Zeek
-conns, not committed) and prints how many labels matched a Zeek conn, what
-each label correction changed, and what the SSH links of
-`benchmark/casinolimit/ssh_links.csv` (from scripts/link_ssh.py) added. Then it updates
+conns, not committed) and prints how many labels matched a Zeek conn and what
+each label correction changed. Then it updates
 `benchmark/casinolimit/items.csv`: the items of the built instances replace
 their old rows, and the other rows stay.
 
@@ -28,8 +27,8 @@ from nids2ttpbench import casinolimit as cl
 from nids2ttpbench.config import CONFIG_PATH, load_config
 
 
-def build_instance(root: Path, instance: str, corrections: pd.DataFrame, ssh_links: pd.DataFrame,
-                   out: Path, window_s: float) -> pd.DataFrame:
+def build_instance(root: Path, instance: str, corrections: pd.DataFrame, out: Path,
+                   window_s: float) -> pd.DataFrame:
     began = time.time()
     zeek = cl.load_zeek(root, instance)
     labels = cl.load_labels(root, instance)
@@ -37,13 +36,6 @@ def build_instance(root: Path, instance: str, corrections: pd.DataFrame, ssh_lin
     for line in report:
         print("  correction:", line)
     alerts, unmatched = cl.label_conns(zeek, labels)
-    links = ssh_links[ssh_links["instance"] == instance]
-    if len(links):
-        ssh_alerts, status = cl.label_ssh_conns(zeek, links)
-        before = dict(zip(alerts["uid"], alerts["techniques"]))
-        alerts = cl.merge_alerts(alerts, ssh_alerts)
-        changed = sum(before.get(u) != t for u, t in zip(alerts["uid"], alerts["techniques"]))
-        print(f"  ssh links: {status.value_counts().to_dict()}, {changed} conns got new techniques")
     alerts.to_csv(out / f"{instance}_alerts.csv", index=False)
     items = cl.make_items(instance, alerts, window_s)
     print(f"{instance}: {len(zeek)} conns, {len(labels)} labels, "
@@ -76,13 +68,12 @@ def main() -> None:
     out = config["casinolimit"]["build_dir"]
     names = args.instances or cl.instances(root)
     corrections = cl.load_corrections()
-    ssh_links = cl.load_ssh_links()
     unknown = set(corrections["instance"]) - set(cl.instances(root))
     if not args.instances and unknown:
         raise SystemExit(f"corrections for instances not in {root}: {sorted(unknown)}")
     out.mkdir(parents=True, exist_ok=True)
 
-    built = pd.concat([build_instance(root, n, corrections, ssh_links, out, args.window) for n in names],
+    built = pd.concat([build_instance(root, n, corrections, out, args.window) for n in names],
                       ignore_index=True)
     if cl.ITEMS_CSV.exists():
         old = pd.read_csv(cl.ITEMS_CSV)

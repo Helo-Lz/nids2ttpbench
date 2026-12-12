@@ -17,8 +17,6 @@ The benchmark definition (what the model may see, items, scoring) is in
 import ast
 import math
 import random
-import re
-from collections.abc import Iterable
 from pathlib import Path
 
 import pandas as pd
@@ -28,7 +26,6 @@ CORRECTIONS_CSV = BENCHMARK_DIR / "label_corrections.csv"
 ITEMS_CSV = BENCHMARK_DIR / "items.csv"
 SPLIT_CSV = BENCHMARK_DIR / "split.csv"
 CONTEXT_TEMPLATE = BENCHMARK_DIR / "network_context.md"
-SSH_LINKS_CSV = BENCHMARK_DIR / "ssh_links.csv"
 
 SENSORS = ("start", "meetingcam", "bastion", "intranet")
 
@@ -258,144 +255,6 @@ def label_conns(zeek: pd.DataFrame, labels: pd.DataFrame) -> tuple[pd.DataFrame,
 
 
 # ---------------------------------------------------------------------------
-# SSH links. CasinoLimit rarely links ssh commands to their flows. We link them
-# with the audit log: a labelled ssh process -> its connect() calls (exact
-# destination and time) -> the Zeek conn. Only certain links give labels; the
-# rest stays unlabelled. scripts/link_ssh.py writes the links to SSH_LINKS_CSV,
-# so the build needs only the flows.
-
-# connect() time relative to the labelled event of the same process. The event
-# can be the execve, socket or connect of the process.
-SSH_WINDOW_S = (-10.0, 60.0)
-
-HOST_ADDRESSES = {"start": ["10.35.{X}.10"], "meetingcam": ["10.35.{X}.11"],
-                  "bastion": ["10.35.{X}.20", "10.135.{X}.20"], "intranet": ["10.135.{X}.10"]}
-
-_AUDIT_ID = re.compile(rb"msg=audit\(([\d.]+):(\d+)\)")
-_AUDIT_PID = re.compile(rb" pid=(\d+) ")
-_AUDIT_ADDR = re.compile(rb" laddr=([0-9a-fA-F.:]+) lport=(\d+)")
-
-
-def host_name(name: str) -> str:
-    """Return the short host name: `start-95`, `bastion.casinolimit.bzh` -> `start`, `bastion`."""
-    return re.split(r"[-.]", name)[0]
-
-
-def parse_ssh_connects(lines: Iterable[bytes], pids: set[str]) -> list[tuple[str, float, str, int]]:
-    """Return `(pid, time, dst_ip, dst_port)` of the connect() calls of `ssh` processes in `pids`.
-
-    `lines` are the lines of one audit.log. One audit event is several lines
-    with the same `audit(time:serial)` id: the SYSCALL line has the pid, the
-    SOCKADDR line the destination, in no fixed order. Records without an IP
-    address (unix sockets) are skipped. Repeated lines are counted once.
-    """
-    syscalls: dict[bytes, tuple[str, float]] = {}  # audit id -> (pid, time)
-    sockaddrs: dict[bytes, tuple[str, int]] = {}  # recent audit id -> (ip, port)
-    found: dict[bytes, tuple[str, float, str, int]] = {}
-    for line in lines:
-        if line.startswith(b"type=SYSCALL"):
-            if b" syscall=42 " not in line or b'comm="ssh"' not in line:
-                continue
-            pid = _AUDIT_PID.search(line).group(1).decode()
-            if pid not in pids:
-                continue
-            m = _AUDIT_ID.search(line)
-            syscalls[m.group(0)] = (pid, float(m.group(1)))
-        elif line.startswith(b"type=SOCKADDR"):
-            addr = _AUDIT_ADDR.search(line)
-            if addr is None:
-                continue
-            sockaddrs[_AUDIT_ID.search(line).group(0)] = (addr.group(1).decode(), int(addr.group(2)))
-            if len(sockaddrs) > 10000:  # keep memory bounded: lines of one event are adjacent
-                sockaddrs.pop(next(iter(sockaddrs)))
-        else:
-            continue
-        key = _AUDIT_ID.search(line).group(0)
-        if key in syscalls and key in sockaddrs and key not in found:
-            found[key] = syscalls[key] + sockaddrs[key]
-    return list(found.values())
-
-
-def is_loopback(ip: str) -> bool:
-    return ip.startswith("127.") or ip == "::1"
-
-
-def select_ssh_links(events: pd.DataFrame, connects: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
-    """Join labelled ssh events with the connect() calls of their process.
-
-    `events`: `instance, host, pid, event_ts, event_uid, technique`.
-    `connects`: `instance, host, pid, connect_ts, dst_ip, dst_port`.
-    A connect belongs to an event if it is within `SSH_WINDOW_S` of it and
-    leaves the host (not loopback, which covers DNS via 127.0.0.53 and the
-    local end of `-L` forwards).
-
-    Returns:
-        links: one row per (connect, technique), with the event UIDs joined.
-        status: per (instance, host, pid): `linked`, `loopback only` or `no connect`.
-    """
-    keys = ["instance", "host", "pid"]
-    joined = events.merge(connects, on=keys, how="left")
-    delta = joined["connect_ts"] - joined["event_ts"]
-    in_window = delta.between(*SSH_WINDOW_S)
-    outside = in_window & ~joined["dst_ip"].fillna("127.0.0.1").map(is_loopback)
-    links = (joined[outside]
-             .groupby(keys + ["connect_ts", "dst_ip", "dst_port", "technique"], as_index=False)
-             .agg(event_uids=("event_uid", _joined)))
-    links["dst_port"] = links["dst_port"].astype(int)
-    status = (joined.assign(outside=outside, in_window=in_window).groupby(keys)
-              .apply(lambda g: "linked" if g["outside"].any()
-                     else "loopback only" if g["in_window"].any() else "no connect",
-                     include_groups=False))
-    return links, status
-
-
-def load_ssh_links(path: Path = SSH_LINKS_CSV) -> pd.DataFrame:
-    return pd.read_csv(path, dtype={"pid": str, "event_uids": str})
-
-
-def label_ssh_conns(zeek: pd.DataFrame, links: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
-    """Move the techniques of the SSH links of one instance to its Zeek conns.
-
-    A link matches the conns from one of the host's own addresses to its
-    destination that start within `MATCH_TOLERANCE_S` of the connect(). It is
-    certain if they all share one 5-tuple (copies seen by several sensors).
-    Otherwise it gives no label.
-
-    Returns:
-        alerts: as in `label_conns`.
-        status: per link: `linked`, `no conn` or `ambiguous`.
-    """
-    x = subnet_id(zeek)
-    rows, status = [], []
-    for link in links.itertuples():
-        sources = [a.format(X=x) for a in HOST_ADDRESSES[link.host]]
-        found = zeek[(zeek["id_resp_h"] == link.dst_ip) & (zeek["id_resp_p"] == link.dst_port)
-                     & zeek["id_orig_h"].isin(sources)
-                     & ((zeek["ts"] - link.connect_ts).abs() <= MATCH_TOLERANCE_S)]
-        tuples = found[["id_orig_h", "id_orig_p", "id_resp_h", "id_resp_p", "proto"]].drop_duplicates()
-        if len(tuples) != 1:
-            status.append("no conn" if tuples.empty else "ambiguous")
-            continue
-        status.append("linked")
-        rows.append(found[["sensor", "uid", "ts", "end_ts"]].assign(
-            techniques=link.technique, event_uids=link.event_uids))
-    alerts = merge_alerts(*rows) if rows else pd.DataFrame(
-        columns=["sensor", "uid", "ts", "end_ts", "techniques", "event_uids"])
-    return alerts, pd.Series(status, index=links.index, dtype=str)
-
-
-def merge_alerts(*frames: pd.DataFrame) -> pd.DataFrame:
-    """Merge alert tables: one row per conn, with the union of techniques and event UIDs."""
-    frames = [f for f in frames if not f.empty]
-    if not frames:
-        return pd.DataFrame(columns=["sensor", "uid", "ts", "end_ts", "techniques", "event_uids"])
-    alerts = (pd.concat(frames, ignore_index=True)
-              .groupby(["sensor", "uid", "ts", "end_ts"], as_index=False)
-              .agg(techniques=("techniques", _joined), event_uids=("event_uids", _joined)))
-    return alerts.sort_values(["end_ts", "uid"]).reset_index(drop=True)
-
-
-# ---------------------------------------------------------------------------
 # Items
 
 
@@ -540,19 +399,54 @@ def item_input(item: pd.Series, conns: pd.DataFrame) -> dict:
 # Scoring
 
 
+def save_predictions(predictions: dict[str, set[str]], path: Path) -> None:
+    """Write predictions as CSV `item_id,techniques` (IDs joined with `;`, empty for none)."""
+    rows = [{"item_id": i, "techniques": ";".join(sorted(t))} for i, t in sorted(predictions.items())]
+    pd.DataFrame(rows, columns=["item_id", "techniques"]).to_csv(path, index=False)
+
+
+def load_predictions(path: Path, items: pd.DataFrame) -> dict[str, set[str]]:
+    """Read a predictions CSV (`save_predictions`). Fails on unknown or repeated item IDs.
+
+    `items` are all items (`load_items()`), so that a file with the
+    predictions of both splits can be scored on one split.
+    """
+    frame = pd.read_csv(path, dtype=str, keep_default_na=False)
+    if list(frame.columns) != ["item_id", "techniques"]:
+        raise ValueError(f"{path}: columns must be item_id,techniques, not {list(frame.columns)}")
+    repeated = frame.loc[frame["item_id"].duplicated(), "item_id"]
+    if len(repeated):
+        raise ValueError(f"{path}: repeated item IDs, e.g. {repeated.iloc[0]}")
+    unknown = set(frame["item_id"]) - set(items["item_id"])
+    if unknown:
+        raise ValueError(f"{path}: {len(unknown)} unknown item IDs, e.g. {min(unknown)}")
+    return {i: {t for t in ts.split(";") if t} for i, ts in zip(frame["item_id"], frame["techniques"])}
+
+
 def score(predictions: dict[str, set[str]], items: pd.DataFrame) -> dict:
-    """Score predicted technique sets against the item truths.
+    """Score predicted technique sets against the item truths, per window and per incident.
 
     A missing item counts as an empty prediction. IDs are compared at the
-    parent technique level. Macro F1 averages the techniques that occur in
-    the truth.
+    parent technique level. The top-level metrics are per item (window). The
+    `incident` metrics treat each instance as one incident: the union of the
+    predictions of its items against the union of their truths.
+    """
+    truths = items["techniques"].str.split(";").map(set)
+    predicted = items["item_id"].map(
+        lambda i: {parent_technique(t) for t in predictions.get(i, set())})
+    by_instance = pd.DataFrame({"instance": items["instance"], "truth": truths, "predicted": predicted})
+    incidents = by_instance.groupby("instance").agg(lambda sets: set().union(*sets))
+    return {**_set_metrics(list(zip(truths, predicted))),
+            "incident": _set_metrics(list(zip(incidents["truth"], incidents["predicted"])))}
+
+
+def _set_metrics(pairs: list[tuple[set[str], set[str]]]) -> dict:
+    """Exact match, micro P/R/F1, per-technique P/R/F1 and macro F1 over (truth, predicted) pairs.
+
+    Macro F1 averages the techniques that occur in the truth.
     """
     counts: dict[str, list[int]] = {}  # technique -> [tp, fp, fn]
-    exact = 0
-    for item in items.itertuples():
-        truth = set(item.techniques.split(";"))
-        predicted = {parent_technique(t) for t in predictions.get(item.item_id, set())}
-        exact += predicted == truth
+    for truth, predicted in pairs:
         for t in truth | predicted:
             c = counts.setdefault(t, [0, 0, 0])
             c[0] += t in truth and t in predicted
@@ -569,8 +463,8 @@ def score(predictions: dict[str, set[str]], items: pd.DataFrame) -> dict:
     supported = [m["f1"] for m in per_technique.values() if m["support"]]
     totals = [sum(c[i] for c in counts.values()) for i in range(3)]
     return {
-        "items": len(items),
-        "exact_match": exact / len(items) if len(items) else 0.0,
+        "items": len(pairs),
+        "exact_match": sum(t == p for t, p in pairs) / len(pairs) if pairs else 0.0,
         "micro": prf(*totals),
         "macro_f1": sum(supported) / len(supported) if supported else 0.0,
         "per_technique": per_technique,
