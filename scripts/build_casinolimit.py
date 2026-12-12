@@ -37,10 +37,12 @@ def build_instance(root: Path, instance: str, corrections: pd.DataFrame, out: Pa
         print("  correction:", line)
     alerts, unmatched = cl.label_conns(zeek, labels)
     alerts.to_csv(out / f"{instance}_alerts.csv", index=False)
-    items = cl.make_items(instance, alerts, window_s)
+    windows = cl.make_items(instance, alerts, window_s)
+    items = cl.cap_items(windows)
     print(f"{instance}: {len(zeek)} conns, {len(labels)} labels, "
           f"{len(unmatched)} unmatched ({len(unmatched) / max(len(labels), 1):.2%}), "
-          f"{len(alerts)} alerts, {len(items)} items ({time.time() - began:.0f} s)")
+          f"{len(alerts)} alerts, {len(windows)} alert windows, {len(items)} items after the cap "
+          f"({time.time() - began:.0f} s)")
     if len(unmatched):
         by = unmatched.groupby(["sensor", "technique"]).size().to_dict()
         print("  unmatched by sensor and technique:", by)

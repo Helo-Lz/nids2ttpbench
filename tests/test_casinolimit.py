@@ -128,6 +128,14 @@ class TestItemsAndVisibility(unittest.TestCase):
         self.assertEqual(items["techniques"].tolist(), ["T1016;T1046;T1595", "T1082"])
         self.assertEqual(items["n_alerts"].tolist(), [2, 1])
 
+    def test_cap_keeps_first_middle_and_last_window_of_each_truth(self):
+        # 5 T1046 windows in a row and one T1082 window: the T1082 window stays whatever its
+        # neighbours are; of the scan windows, the 1st, 3rd and 5th stay.
+        items = pd.DataFrame({"item_id": list("abcdef"), "instance": ["x"] * 6,
+                              "window_start": [0, 60, 120, 180, 240, 300],
+                              "techniques": ["T1046", "T1046", "T1082", "T1046", "T1046", "T1046"]})
+        self.assertEqual(cl.cap_items(items)["item_id"].tolist(), ["a", "c", "d", "f"])
+
     def test_split_rule_flags_one_sided_and_unbalanced_techniques(self):
         # T1 is in 2 instances, both in test: one-sided. T2 is in 5 instances
         # with 1 of 5 items in test (20%): balanced. The total (3 of 8 items

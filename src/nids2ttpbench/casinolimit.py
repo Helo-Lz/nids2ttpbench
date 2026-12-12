@@ -29,6 +29,9 @@ CONTEXT_TEMPLATE = BENCHMARK_DIR / "network_context.md"
 
 SENSORS = ("start", "meetingcam", "bastion", "intranet")
 
+# Items per (instance, truth set); see cap_items.
+MAX_ITEMS_PER_TRUTH = 3
+
 # Times in labelled_flows are local time. The dataset README says UTC+1, but the
 # data is UTC+2 (French summer time in May): in emotionia the labelled record at
 # 17:44:36.815 is the Zeek conn with ts 1715874276.816 (15:44:36.816 UTC).
@@ -279,6 +282,24 @@ def make_items(instance: str, alerts: pd.DataFrame, window_s: float) -> pd.DataF
         })
     return pd.DataFrame(rows, columns=["item_id", "instance", "window_start", "window_end",
                                        "n_alerts", "techniques"])
+
+
+def cap_items(items: pd.DataFrame, max_per_truth: int = MAX_ITEMS_PER_TRUTH) -> pd.DataFrame:
+    """Keep at most `max_per_truth` windows per (instance, truth), evenly spaced in time.
+
+    A long scan fills dozens of consecutive windows with the same truth (38 T1046 windows in
+    epique). They add run time but little information. With 3, the first, middle and last
+    windows of such a group stay. Dropped windows are not items, but their alerts stay visible
+    conns for later items.
+    """
+    items = items.sort_values(["instance", "window_start"]).reset_index(drop=True)
+    groups = items.groupby(["instance", "techniques"])
+    rank, size = groups.cumcount(), groups["item_id"].transform("size")
+    steps = max(max_per_truth - 1, 1)
+    keep = size <= max_per_truth
+    for k in range(max_per_truth):
+        keep |= rank == k * (size - 1) // steps
+    return items[keep].reset_index(drop=True)
 
 
 def draw_split(instance_names: list[str], seed: int, test_fraction: float = 0.3) -> pd.DataFrame:

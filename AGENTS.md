@@ -114,7 +114,8 @@ Run the full build and the baselines in the background: they take minutes. Check
 - The same connection appears once per sensor that saw it, with different
   uids. Zeek uids are unique across the sensors of an instance.
 - Only 66 of the 140 instances have any technique label in the flows, so
-  only 66 have items (469 items). Most alerts are nmap probes (T1046).
+  only 66 have items (469 alert windows, 239 items after `cap_items`). Most
+  alerts are nmap probes (T1046).
 - CasinoLimit's flow labels miss most plain SSH logins between the hosts
   (Manatee made no relation for them). They stay unlabelled on purpose. Two
   ways to add them were tried and dropped: Manatee relations applied to Zeek

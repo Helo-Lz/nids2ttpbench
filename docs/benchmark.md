@@ -17,6 +17,14 @@ may only use what a NIDS would have logged **up to the decision time**.
   multiples of 60 s since the Unix epoch.
 - The alerts of an item are the alerted conns that **end** inside the window.
   A window without alerts is not an item.
+- **At most 3 items per incident and truth.** A long scan fills dozens of
+  consecutive windows with the same truth (39 alert windows in epique, 38
+  of them T1046). `cap_items` keeps the first, middle and last window of
+  each (instance, truth set) group; the other windows are not items. Their
+  alerts stay visible conns for the later items. The cap keeps an LLM run
+  short (about 13 minutes for dev with a local 27B model) and reduces the
+  weight of scans: 239 items instead of 469 alert windows, 49% pure T1046
+  instead of 66%. Added on 2026-12-12 before any LLM result was read.
 - The decision time of an item is the end of its window.
 - The truth of an item is the set of techniques of all its alerts, compared
   at the parent level (`T1016.001` counts as `T1016`). An item can have
@@ -46,17 +54,18 @@ The rule (`casinolimit.make_split`):
      items in test;
    - test has 25-35% of all items.
 
-The split was made on 2026-12-12 from the 469 items of that day. **Seed
-382** was the first seed to pass. The result:
+The split was made on 2026-12-12 from the 469 alert windows of that day
+(before the cap). **Seed 382** was the first seed to pass. After the cap,
+it still passes all checks. The result with the 239 items:
 
 | Technique | Items dev | Items test | Instances dev | Instances test |
 | --- | ---: | ---: | ---: | ---: |
-| T1046 | 223 | 90 | 36 | 12 |
-| T1082 | 44 | 19 | 26 | 10 |
-| T1125 | 37 | 11 | 4 | 2 |
-| T1016 | 10 | 4 | 6 | 4 |
-| T1105 | 9 | 2 | 3 | 2 |
+| T1046 | 91 | 31 | 36 | 12 |
+| T1082 | 39 | 19 | 26 | 10 |
+| T1125 | 12 | 6 | 4 | 2 |
+| T1016 | 8 | 4 | 6 | 4 |
 | T1572 | 7 | 3 | 3 | 2 |
+| T1105 | 7 | 2 | 3 | 2 |
 | T1018 | 3 | 2 | 3 | 1 |
 | T1021 | 3 | 1 | 1 | 1 |
 | T1570 | 1 | 2 | 1 | 1 |
@@ -65,7 +74,7 @@ The split was made on 2026-12-12 from the 469 items of that day. **Seed
 | T1078 | 1 | 0 | 1 | 0 |
 | T1518 | 0 | 1 | 0 | 1 |
 | T1219 | 0 | 1 | 0 | 1 |
-| **All items** | **336** | **133** | 47 of 98 | 19 of 42 |
+| **All items** | **170** | **69** | 47 of 98 | 19 of 42 |
 
 The last row counts the instances that have items, out of all instances on
 that side.
@@ -137,21 +146,22 @@ together with the per-technique scores.
 ## Baselines
 
 `scripts/baselines.py` writes the predictions of two trivial baselines,
-learned on dev (2026-12-12, 469 items, split seed 382):
+learned on dev (2026-12-12, 239 items, split seed 382):
 - `majority`: every item gets the most common dev truth, `{T1046}`.
 - `port`: each target alert votes with its protocol and destination port;
   a (proto, port) pair predicts the techniques of at least half of its dev
   alerts.
 
-Test scores (133 windows, 19 incidents):
+Test scores (69 windows, 19 incidents):
 
 | Baseline | Window micro F1 | Window exact | Window macro F1 | Incident micro F1 | Incident macro F1 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| majority | 0.669 | 0.662 | 0.073 | 0.429 | 0.070 |
-| port | 0.696 | 0.692 | 0.165 | 0.533 | 0.161 |
+| majority | 0.440 | 0.420 | 0.056 | 0.429 | 0.070 |
+| port | 0.493 | 0.478 | 0.149 | 0.533 | 0.161 |
 
-A method must beat these numbers to show that it understands the traffic:
-predicting T1046 everywhere already gives a window micro F1 of 0.67. The
+A method must beat these numbers to show that it understands the traffic.
+Before the cap, predicting T1046 everywhere gave a window micro F1 of 0.67
+(0.44 after it). The
 dev scores of `port` are in-sample (it learns from all dev instances), so
 compare methods on dev only with out-of-fold versions.
 
@@ -196,9 +206,9 @@ dropped, so that the alerts are exactly CasinoLimit's labelled flows:
   (Active Scanning, marked as doubtful). T1595 reaches the flows in no
   instance, so no item has it.
 - **One technique dominates.** Most alerts are nmap probes, and a window
-  during a scan can have thousands of alerts. Of the 469 items, 313 contain
-  T1046. The next are T1082 (63 items) and T1125 (48). The other 11
-  techniques have 14 items or fewer. Report per-technique scores, not only
+  during a scan can have thousands of alerts. Of the 239 items, 122 contain
+  T1046. The next are T1082 (58 items) and T1125 (18). The other 11
+  techniques have 12 items or fewer. Report per-technique scores, not only
   micro scores.
 - **Copies.** A connection between two monitored hosts appears once per
   sensor that saw it, so `n_alerts` counts copies.
@@ -223,7 +233,7 @@ dropped, so that the alerts are exactly CasinoLimit's labelled flows:
   between the hosts that last up to 8.5 h carry T1046 in `labelled_flows`.
   In grandiose, a 5.8 h HTTP session to meetingcam carries T1018. They are
   probably caught by the time and destination query of a concurrent nmap
-  or ping command, like issue 9. 13 items contain such alerts, and 8 items
+  or ping command, like issue 9. 5 items contain such alerts, and 4 items
   have no other alerts. They have not been checked against the host logs
   yet, so they are not in `label_corrections.csv`.
 - **Late alerts for long connections.** A conn becomes visible, and an
