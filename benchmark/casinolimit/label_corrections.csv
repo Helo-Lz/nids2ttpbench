@@ -1,0 +1,13 @@
+# Corrections of CasinoLimit flow labels. Evidence: docs/casinolimit_label_issues.md.
+# A row selects the labels of event_uid with old_technique. keep_before (local
+# time, as in labelled_flows) removes the selected labels on records that start
+# at or after it. The rest get new_technique; an empty new_technique removes them.
+# Issues 2, 3 and 8 have no flow records, so they have no row here.
+instance,event_uid,old_technique,new_technique,keep_before,issue
+vortex,63850-start,T1082,T1046,,1
+vortex,63859-start,T1082,T1046,,1
+enchante,39507-start,T1018,T1016,,4
+symphonie,168538-meet,T1018,T1016,,5
+vortex,170382-meet,T1018,T1016,,6
+rantaplan,78948-start,T1018,T1016,,7
+snoopy,681743-start,T1078,T1078,2024-05-18 04:51:00,9

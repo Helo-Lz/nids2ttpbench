@@ -1,0 +1,24 @@
+[project]
+name = "nids2ttpbench"
+version = "0.1.0"
+description = "Benchmark for mapping NIDS alerts to MITRE ATT&CK techniques (CasinoLimit, Zeek conn logs)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pandas>=3.1.2",
+]
+
+[project.scripts]
+nids2ttpbench = "nids2ttpbench:main"
+
+[build-system]
+requires = ["uv_build>=0.12.22,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.7",
+]
+
+[tool.ruff]
+line-length = 110

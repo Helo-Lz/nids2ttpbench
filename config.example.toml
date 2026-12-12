@@ -1,0 +1,9 @@
+# Copy to config.toml (not committed) and set the paths.
+# Relative paths are relative to the folder of this file.
+
+[casinolimit]
+# Folder where the Zenodo files of CasinoLimit (record 17256954) are unzipped.
+# It must contain labelled_flows/ and flows_zeek/.
+data_dir = "/path/to/casinolimit"
+# Where the build script writes the labelled Zeek conns (<instance>_alerts.csv).
+build_dir = "build/casinolimit"
