@@ -53,15 +53,23 @@ def host_label(ip: str, role: dict[str, str]) -> str:
     return f"external ({ip})"
 
 
-def unique_conns(conns: pd.DataFrame) -> pd.DataFrame:
-    """Keep one row per connection: copies from several sensors have the same 5-tuple and start."""
+def unique_conns(conns: pd.DataFrame, keep: str = "first_end") -> pd.DataFrame:
+    """Keep one row per connection: copies from several sensors have the same 5-tuple and start.
+
+    `keep="first_end"` keeps the copy that ended first (for earlier alerts, see below);
+    `keep="most_packets"` keeps the most complete copy. Use it only when all copies are visible,
+    as for the targets: a sensor can record a partial copy (1 packet, state S0) of a full HTTP
+    exchange, and that copy often ends first.
+    """
     key = conns["proto"].astype(str) + "|" + conns["ts"].round(0).astype("Int64").astype(str)
     for column in ("id_orig_h", "id_orig_p", "id_resp_h", "id_resp_p"):
         key = key + "|" + conns[column].astype(str)
     pkts = conns["orig_pkts"].fillna(0) + conns["resp_pkts"].fillna(0)
     # Keep the copy that ended first: a connection then has a kept row ending before a time t
     # exactly when one of its copies does, so deduplicating before a time cutoff is safe.
-    return conns.assign(_key=key, _pkts=pkts).sort_values("end_ts", kind="stable").drop_duplicates("_key")
+    by = "end_ts" if keep == "first_end" else "_pkts"
+    ordered = conns.assign(_key=key, _pkts=pkts).sort_values(by, kind="stable", ascending=keep == "first_end")
+    return ordered.drop_duplicates("_key")
 
 
 def port_text(ports: pd.Series) -> str:
@@ -163,7 +171,7 @@ def describe(item: pd.Series, model_input: dict, earlier: pd.DataFrame) -> tuple
     """`earlier`: from `EarlierAlerts`, built only from visible rows."""
     conns = model_input["conns"]
     role = roles(subnet_from_context(model_input["network_context"]))
-    targets = unique_conns(conns[conns["uid"].isin(model_input["target_uids"])])
+    targets = unique_conns(conns[conns["uid"].isin(model_input["target_uids"])], keep="most_packets")
     first_alert_ts = earlier["end_ts"].min() if len(earlier) else None
     start = pd.to_datetime(item["window_start"], unit="s")
     lines = [(f"Window: {start:%Y-%m-%d %H:%M:%S} to +60 s (UTC). "
@@ -184,17 +192,19 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--instances", nargs="+")
     parser.add_argument("--config", type=Path, default=CONFIG_PATH)
+    parser.add_argument("--out", type=Path, default=OUT)
     args = parser.parse_args()
+    out = args.out
 
     config = load_config(args.config)
     root, build_dir = cl.data_dir(config), config["casinolimit"]["build_dir"]
     items = cl.load_items()
     split = pd.read_csv(cl.SPLIT_CSV).set_index("instance")["split"]
     names = args.instances or sorted(items["instance"].unique())
-    OUT.parent.mkdir(parents=True, exist_ok=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
     done = {}
-    if OUT.exists():
-        done = {r["item_id"]: r for r in map(json.loads, OUT.read_text().splitlines())}
+    if out.exists():
+        done = {r["item_id"]: r for r in map(json.loads, out.read_text().splitlines())}
     for instance in names:
         conns = cl.load_conns(root, instance, build_dir)
         earlier = EarlierAlerts()
@@ -207,8 +217,8 @@ def main() -> None:
                                      "text": text, "features": feats, "ports": ports}
         print(f"{instance}: {int((items['instance'] == instance).sum())} items", flush=True)
     rows = [done[i] for i in items["item_id"] if i in done]
-    OUT.write_text("".join(json.dumps(r) + "\n" for r in rows))
-    print(f"{len(rows)} items in {OUT}")
+    out.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    print(f"{len(rows)} items in {out}")
 
 
 if __name__ == "__main__":

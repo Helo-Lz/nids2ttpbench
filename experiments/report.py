@@ -43,6 +43,8 @@ def main() -> None:
             "I micro F1": r["incident"]["micro"]["f1"], "I P": r["incident"]["micro"]["precision"],
             "I R": r["incident"]["micro"]["recall"], "I macro F1": r["incident"]["macro_f1"],
             "s/item": meta.get("mean_seconds_per_item"), "errors": meta.get("errors"),
+            "wall min": (meta.get("wall_seconds_total", meta.get("wall_seconds_this_call")) or 0) / 60 or None,
+            "calls": meta.get("calls"),
         })
         if run.name.removesuffix(f"-{args.split}") in args.per_technique:
             per_technique[run.name] = {t: m["f1"] for t, m in r["per_technique"].items() if m["support"]}

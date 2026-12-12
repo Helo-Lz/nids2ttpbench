@@ -248,6 +248,8 @@ def main() -> None:
         done = {r["item_id"]: r for r in old if "error" not in r
                 and r["item_id"] in prompts and r.get("prompt") == sha(prompts[r["item_id"]])}
     todo = [r for r in items if r["item_id"] not in done]
+    reused = len(done)
+    previous = json.loads((out / "meta.json").read_text()) if (out / "meta.json").exists() else {}
     print(f"{name}: {len(items)} items, {len(done)} done, {len(todo)} to run", flush=True)
     began = time.time()
     with open(responses_path, "a") as f, ThreadPoolExecutor(args.workers) as pool:
@@ -271,6 +273,10 @@ def main() -> None:
     meta = {"model": args.model, "backend": args.backend, "mode": args.mode, "k": args.k,
             "split": args.split, "think": args.think, "num_ctx": args.num_ctx, "workers": args.workers,
             "items": len(items), "errors": errors, "wall_seconds_this_call": time.time() - began,
+            # Sum over all calls of this run (resumes after a stop, retries of failed items).
+            "wall_seconds_total": previous.get("wall_seconds_total", previous.get("wall_seconds_this_call", 0))
+            + time.time() - began, "calls": previous.get("calls", 1 if previous else 0) + 1,
+            "reused_responses_at_start": reused,
             "mean_seconds_per_item": float(np.mean(seconds)) if seconds else None,
             "settings_hash": settings_hash, "snapshot": launch, "item_ids_hash": sha(" ".join(prompts)),
             "date": time.strftime("%Y-%m-%d %H:%M")}

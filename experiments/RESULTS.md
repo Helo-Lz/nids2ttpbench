@@ -34,10 +34,58 @@ item for the ML baselines.
 **Evaluation.** Dev scores of the trained baselines are out-of-fold: 5 folds
 grouped by incident, so an item is never predicted with its own incident in
 training. Example retrieval also skips the item's own incident. Every method
-is scored on all 336 dev items (missing = empty). Test (133 items) is used
+is scored on all 170 dev items (missing = empty). Test (69 items) is used
 only for the final configurations, chosen on dev.
 
 **Models.** Local (Ollama on this machine, one request at a time):
 `qwen3.8:27b`, `llama3.1:8b`. Ollama cloud: listed per run. All with
 temperature 0 and seed 42. Cloud runs are not fully deterministic (see
 nids2ttp: differences of a few items are noise).
+
+## Changes to the benchmark during these experiments
+
+- **Cap of 3 windows per incident and truth set** (commit `9f60ebe`). The
+  first local zero-shot run (qwen3.8:27b, no thinking) took 4.5 s per item
+  on average, so about 25 minutes for the 336 dev windows and 35 minutes
+  for all 469. The cloud models were slower when run in parallel. The cap
+  keeps 239 items (170 dev, 69 test); the split still passes its checks.
+  This was decided on run time, before any LLM score was computed. Runs
+  started before the cap reused their responses for the kept items (same
+  prompt hash), and every score below is on the 170 capped dev items.
+
+## Test scores seen during development
+
+Readers should know which test scores existed before the final runs:
+- `docs/benchmark.md` gives the test scores of the two trivial baselines
+  (`scripts/baselines.py`, majority and port), computed before any
+  experiment. Nothing is tuned on them.
+- The first version of `experiments/run_ml.py` also predicted test for all
+  five ML baselines, and logged test metrics to MLflow (16:20–16:25). I did
+  not print or read them; they were deleted from MLflow, and test
+  predictions are now an explicit final step (`--split test`, commit
+  `52ee1d6`). The supervisor found no sign that they influenced a choice.
+
+## Decisions taken on dev
+
+- `ml-forest`: `class_weight="balanced"` made the forest predict rare
+  techniques far too often (dev window micro F1 0.56 on the uncapped items,
+  below `majority`). It now uses no class weights (0.86 on the uncapped
+  items).
+- `attack_rag`: Qwen3-embedding needs an instruction on the query side. For
+  a port-scan summary, T1046 is not in the top 5 without it and first with
+  it. Checked on hand-written queries, not on items.
+- The prepared input was rebuilt with earlier alerts taken only from the
+  visible rows of `item_input()` (as the supervisor asked). It is
+  byte-identical to the input used by the first runs (SHA-256 `e478f0bd…`).
+
+## Dev results: trivial and ML baselines
+
+Out-of-fold, 170 dev windows, 47 incidents (W = per window, I = per incident).
+
+| Method | W micro F1 | W exact | W macro F1 | I micro F1 |
+| --- | ---: | ---: | ---: | ---: |
+| ml-majority | 0.529 | 0.512 | 0.058 | 0.541 |
+| ml-port | 0.555 | 0.518 | 0.143 | 0.564 |
+| ml-tree | 0.700 | 0.635 | 0.303 | 0.680 |
+| ml-forest | 0.779 | 0.765 | 0.270 | 0.812 |
+| ml-knn | 0.791 | 0.782 | 0.308 | 0.805 |

@@ -74,12 +74,13 @@ def log_run(run_dir: Path, split: str, params: dict, tags: dict, traces: list[di
         for name in ("predictions.csv", "meta.json"):
             if (run_dir / name).exists():
                 mlflow.log_artifact(str(run_dir / name))
-        new = [t for t in traces or [] if t["item_id"] not in traced]
+        # Keyed by item and prompt hash: a changed prompt gives a new response and a new trace.
+        new = [t for t in traces or [] if f"{t['item_id']}:{t.get('prompt')}" not in traced]
         for t in new:
             log_trace(t, experiment.experiment_id)
     mlflow.flush_trace_async_logging()
     with open(traced_file, "a") as f:
-        f.writelines(f"{t['item_id']}\n" for t in new)
+        f.writelines(f"{t['item_id']}:{t.get('prompt')}\n" for t in new)
     print(f"mlflow: {run_dir.name} -> run {run.info.run_id}, {len(new)} new traces")
 
 
