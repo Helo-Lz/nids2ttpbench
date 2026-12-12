@@ -69,7 +69,7 @@ def read_key(path: Path) -> str:
     raise ValueError(f"no OLLAMA_API_KEY in {path}")
 
 
-def post(url: str, body: dict, key: str | None = None, timeout: float = 600) -> dict:
+def post(url: str, body: dict, key: str | None = None, timeout: float = 180) -> dict:
     headers = {"Content-Type": "application/json"}
     if key:
         if not url.startswith(CLOUD_URL):
@@ -120,6 +120,19 @@ def cached_embeddings(name: str, texts: list[str]) -> np.ndarray:
     return v
 
 
+def retrieve_examples(items: list[dict], k: int) -> dict[str, list[dict]]:
+    """The k dev items most similar to each item (embedding cosine), never from its own incident."""
+    pool = [r for r in all_items() if r["split"] == "dev"]
+    vectors = cached_embeddings("items", [r["text"] for r in all_items()])
+    index = {r["item_id"]: i for i, r in enumerate(all_items())}
+    pool_vec = vectors[[index[r["item_id"]] for r in pool]]
+    out = {}
+    for r in items:
+        order = np.argsort(-(pool_vec @ vectors[index[r["item_id"]]]))
+        out[r["item_id"]] = [pool[j] for j in order if pool[j]["instance"] != r["instance"]][:k]
+    return out
+
+
 def build_prompts(items: list[dict], mode: str, k: int) -> dict[str, str]:
     """Return the user prompt of each item."""
     prompts = {}
@@ -130,11 +143,8 @@ def build_prompts(items: list[dict], mode: str, k: int) -> dict[str, str]:
         q_vec = cached_embeddings("items-query", [QUERY_INSTRUCTION + r["text"] for r in all_items()])
         index = {r["item_id"]: i for i, r in enumerate(all_items())}
     if mode == "example_rag":
-        pool = [r for r in all_items() if r["split"] == "dev"]
         truth = cl.load_items().set_index("item_id")["techniques"]
-        q_vec = cached_embeddings("items", [r["text"] for r in all_items()])
-        index = {r["item_id"]: i for i, r in enumerate(all_items())}
-        pool_vec = q_vec[[index[r["item_id"]] for r in pool]]
+        neighbours = retrieve_examples(items, k)
     for r in items:
         parts = [f"Network context:\n{r['context']}", f"Alerts to explain:\n{r['text']}"]
         if mode == "attack_rag":
@@ -144,13 +154,7 @@ def build_prompts(items: list[dict], mode: str, k: int) -> dict[str, str]:
             parts.insert(1, "ATT&CK techniques that may be relevant (retrieved by similarity; "
                             "they can be wrong):\n" + "\n".join(lines))
         if mode == "example_rag":
-            scores = pool_vec @ q_vec[index[r["item_id"]]]
-            examples = []
-            for j in np.argsort(-scores):
-                if pool[j]["instance"] != r["instance"]:  # never an example from the same incident
-                    examples.append(pool[j])
-                if len(examples) == k:
-                    break
+            examples = neighbours[r["item_id"]]
             lines = [f"Example {n + 1}:\n{e['text']}\nTrue techniques: {truth[e['item_id']]}"
                      for n, e in enumerate(examples)]
             parts.insert(1, "Labelled examples from other incidents of the same network "

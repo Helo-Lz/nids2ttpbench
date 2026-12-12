@@ -76,7 +76,19 @@ Readers should know which test scores existed before the final runs:
   it. Checked on hand-written queries, not on items.
 - The prepared input was rebuilt with earlier alerts taken only from the
   visible rows of `item_input()` (as the supervisor asked). It is
-  byte-identical to the input used by the first runs (SHA-256 `e478f0bd…`).
+  byte-identical to the input used by the first runs (SHA-256 `e478f0bd…`,
+  called **input v1**).
+- **Input v2** (SHA-256 `953b0a6f…`): the target alerts are described by
+  their *most complete* copy instead of the copy that ended first. In v1,
+  the metadata request of most T1082 windows showed as "S0, 1 packet, 0
+  bytes", a partial copy from another sensor, although the connection was a
+  full HTTP exchange of 10 packets. All copies of a target are visible, so
+  this is allowed; earlier alerts still use the copy that ended first.
+  110 of 239 item texts changed (58 T1046, 38 T1082 items). Found while
+  reading the errors of the first two LLM runs (qwen3.8:27b 0.453 and
+  gpt-oss:120b 0.448 window micro F1 on dev with v1). All results below
+  use v2; the v1 runs are kept in `build/experiments/runs_v1/` and tagged
+  `input = v1 (superseded…)` in MLflow.
 
 ## Dev results: trivial and ML baselines
 
@@ -86,6 +98,9 @@ Out-of-fold, 170 dev windows, 47 incidents (W = per window, I = per incident).
 | --- | ---: | ---: | ---: | ---: |
 | ml-majority | 0.529 | 0.512 | 0.058 | 0.541 |
 | ml-port | 0.555 | 0.518 | 0.143 | 0.564 |
-| ml-tree | 0.700 | 0.635 | 0.303 | 0.680 |
-| ml-forest | 0.779 | 0.765 | 0.270 | 0.812 |
-| ml-knn | 0.791 | 0.782 | 0.308 | 0.805 |
+| ml-tree | 0.686 | 0.641 | 0.298 | 0.697 |
+| ml-forest | 0.797 | 0.788 | 0.298 | 0.836 |
+| ml-knn | 0.802 | 0.794 | 0.313 | 0.824 |
+
+(Input v2. `majority` and `port` do not use the text or features, so they do
+not change.)
