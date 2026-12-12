@@ -1,0 +1,401 @@
+% Build: uv run tex/make_results.py (from the repository root), then latexmk -pdf report.tex here.
+% Numbers in the text come from gen/*.tex (\res{run}{split}{metric}); the comments on them are by hand.
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[margin=2cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{xspace}
+\usepackage{graphicx}
+\usepackage{tcolorbox}
+\usepackage{tikz}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\usepackage{titlesec}
+\titlespacing*{\section}{0pt}{1.6ex plus 0.5ex}{0.8ex}
+\titlespacing*{\subsection}{0pt}{1.2ex plus 0.4ex}{0.5ex}
+\titlespacing*{\paragraph}{0pt}{0.8ex plus 0.3ex}{0.8em}
+
+\setlist{nosep,leftmargin=1.4em}
+\captionsetup{font=small,labelfont=bf,skip=4pt}
+\setlength{\textfloatsep}{10pt plus 2pt minus 2pt}
+
+% ---------------------------------------------------------------------------
+% Styles (same as the AgentNIRS paper)
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,backgrounds}
+\tikzset{
+  proc/.style={rectangle, rounded corners, draw, minimum height=2.8em, align=center, font=\footnotesize},
+  data/.style={proc, fill=green!80!black!25!white},
+  bstep/.style={proc, fill=cyan!35!white},
+  model/.style={proc, fill=orange!50!white},
+  hidden/.style={proc, dashed, fill=gray!10, font=\scriptsize},
+  arrow/.style={-Latex, thick},
+}
+\newtcolorbox{promptbox}[1][]{colframe=blue!50!gray!80!white, colback=gray!10!white,
+  arc=0pt, boxrule=0.8pt, fonttitle=\bfseries\small, before upper=\raggedright, title={#1},
+  left=3pt, right=3pt, top=2pt, bottom=2pt}
+\newtcolorbox{badanswerbox}[1][]{colframe=red!90!black!90!yellow, colback=red!8!white,
+  arc=0pt, boxrule=0.8pt, fonttitle=\bfseries\small, before upper=\raggedright, title={#1},
+  left=3pt, right=3pt, top=2pt, bottom=2pt}
+\newtcolorbox{takeaway}{colframe=gray!70!white, colback=gray!6!white, arc=0pt, boxrule=0.6pt,
+  left=4pt, right=4pt, top=2pt, bottom=2pt, before upper=\small}
+
+\makeatletter\newcommand{\tabinput}[1]{\@@input #1 }\makeatother
+\newcommand{\Tq}[1]{\textsf{#1}}            % technique ID
+
+\input{gen/stats}
+\input{gen/scores}
+\input{gen/answer_stats}
+\input{gen/vote}
+
+\title{\vspace{-1.5em}nids2ttpbench: a benchmark for mapping NIDS alerts to MITRE ATT\&CK techniques\\
+\large Benchmark definition and first results on CasinoLimit}
+\author{nids2ttp project -- internal report}
+\date{12 December 2026}
+
+\begin{document}
+\maketitle
+\vspace{-1.5em}
+
+\begin{abstract}
+\noindent
+A network intrusion detection system (NIDS) flags connections as alerts but does not say what the attacker does.
+We define a benchmark for this second step: given the alerts of a 60\,s window, give the MITRE ATT\&CK techniques they show.
+The benchmark uses CasinoLimit and Zeek conn logs, assumes perfect alerts, lets a model see only the past, and splits dev and test by incident.
+It has \nItems{} items from \nInstWithItems{} incidents.
+Simple supervised models on 52 flow features are the best methods: a random forest reaches a window micro F1 of \res{ml-forest}{test}{w} on test.
+Zero-shot LLMs stay below the trivial majority baseline, because most labels follow conventions of the dataset:
+the same request to the cloud metadata service is labelled with four different techniques, depending on the command that sent it.
+Five labelled examples in the prompt raise the LLMs to \res{gpt-oss_120b-example_rag}{test}{w}--\res{gemma4_31b-example_rag}{test}{w} on test, but a vote over the same examples, without an LLM, already gets \res{vote-k5}{test}{w}.
+No method finds the rare techniques.
+\end{abstract}
+
+% ===========================================================================
+\section{Introduction}
+
+\paragraph{Task.}
+A NIDS flags some connections as alerts.
+An analyst then needs to know \emph{what} the attacker does, in the terms of MITRE ATT\&CK~\cite{mitre_attack}.
+In nids2ttpbench, a model receives the alerts of one 60\,s window and the network traffic seen so far.
+It answers with a set of technique IDs.
+The score is computed per window and per incident.
+
+\paragraph{Why a new benchmark.}
+Our earlier experiments (nids2ttp) had no held-out set, used features computed from future traffic, wrong labels, and many windows of one command.
+This benchmark fixes these problems with explicit rules, in the spirit of~\cite{apruzzese2023sok,marchioro2025network}.
+It holds no pipeline, only the data loading, truth, items, model input and scoring, so pipelines can use it as a git submodule.
+
+\paragraph{Contributions.}
+(1) A benchmark definition with leakage rules, a fixed dev/test split and two-level scoring (Section~\ref{sec:bench}).
+(2) Classic baselines, a vote over retrieved labelled examples, and eight LLMs, zero-shot and with retrieval, all on the same text input (Section~\ref{sec:baselines}).
+(3) Dev and test results, which show that the benchmark mostly measures the labelling conventions of the dataset, and that labelled examples teach them to an LLM and to a simple vote alike (Section~\ref{sec:results}).
+
+% ===========================================================================
+\section{The benchmark}
+\label{sec:bench}
+
+\begin{figure}[t]
+\begin{minipage}[b]{0.56\linewidth}
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[node distance=0.9em and 0.7em]
+  \node[data] (lab) {CasinoLimit\\labelled flows};
+  \node[bstep, right=of lab] (cor) {Label\\corrections};
+  \node[bstep, right=of cor] (tr) {Transfer to\\Zeek conns};
+  \node[bstep, right=of tr] (win) {60\,s windows,\\cap 3 per truth};
+  \node[data, right=of win] (items) {Items +\\truth};
+  \node[data, below=1.1em of tr] (zeek) {Zeek conn logs\\(4 sensors)};
+  \node[bstep, below=1.1em of win] (inp) {\texttt{item\_input()}:\\past only};
+  \node[model, right=of inp] (m) {Model};
+  \node[bstep, right=of m] (sc) {Score per window\\and incident};
+  \node[hidden, below=0.9em of lab, text width=7.6em] (hid) {Never in the input: labels, commands, host logs, scenario};
+  \draw[arrow] (lab) -- (cor);
+  \draw[arrow] (cor) -- (tr);
+  \draw[arrow] (zeek) -- (tr);
+  \draw[arrow] (tr) -- (win);
+  \draw[arrow] (win) -- (items);
+  \draw[arrow] (zeek) -- (inp);
+  \draw[arrow] (win) -- (inp);
+  \draw[arrow] (inp) -- (m);
+  \draw[arrow] (m) -- (sc);
+  \draw[arrow] (items) -- (sc);
+\end{tikzpicture}}
+\caption{How the benchmark is built (top) and used (bottom). Green: data; blue: benchmark code; orange: the pipeline under test.}
+\label{fig:pipeline}
+\end{minipage}\hfill
+\begin{minipage}[b]{0.42\linewidth}
+\centering\scriptsize\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lrrl}
+\toprule
+ & Dev & Test & Notes \\
+\midrule
+Instances & \nInstDev{} & \nInstTest{} & \nInstWithItems{} with alerts \\
+Incidents (with items) & \nIncDev{} & \nIncTest{} & \medItemsPerInc{} items (median) \\
+Items & \nItemsDev{} & \nItemsTest{} & \nWindows{} before cap \\
+Techniques & \nTechDev{} & \nTechTest{} & \nTechniques{} in total \\
+Items, 2 techniques & \multicolumn{2}{c}{\nMulti{}} & \\
+Only \Tq{T1046} & \pctScanDev\% & \pctScanTest\% & \pctPureScanFull\% before cap \\
+Alerts per item & \multicolumn{2}{c}{median \medAlerts{}} & max \maxAlerts{} \\
+\bottomrule
+\end{tabular}
+\captionof{table}{Benchmark size. Alerts count copies from several sensors.}
+\label{tab:size}
+\end{minipage}
+\end{figure}
+
+\paragraph{Data.}
+CasinoLimit~\cite{kilian2025casinolimit,casinolimit2025zenodo} records a penetration-testing exercise.
+Each of its \nInstances{} instances is one team's attack on four Linux hosts in two networks; one instance is one \emph{incident}.
+Each host runs a Zeek sensor~\cite{zeek}: \nZeekConns{} conn records in total.
+CasinoLimit labels each attack command with techniques and links the command to its flows with a query on source, destination and time.
+
+\paragraph{Truth.}
+Figure~\ref{fig:pipeline} shows the steps.
+\begin{itemize}
+  \item \textbf{Perfect alerts.} A Zeek conn is an alert if and only if it carries a technique label.
+  We add no labels of our own.
+  All other conns are unlabelled context.
+  \item \textbf{Label corrections.} \nCorrections{} documented corrections fix CasinoLimit label errors, for example nmap events labelled \Tq{T1082} and \texttt{ping 8.8.8.8} events that kept the automatic \Tq{T1018}.
+  A correction that matches no record stops the build.
+  \item \textbf{Transfer to Zeek.} Each labelled flow record goes to the Zeek conn of the same sensor and endpoints that started last before it, if the record starts within 1\,s of the conn's lifetime.
+  The flow times are local time (UTC+2), not UTC+1 as the dataset README says.
+  Techniques are compared at the parent level (\Tq{T1016.001} counts as \Tq{T1016}).
+  \item \textbf{Items.} An item is a 60\,s window that contains at least one alert (an alerted conn that \emph{ends} in the window).
+  Its truth is the set of techniques of its alerts.
+  This gives \nWindows{} windows from \nInstWithItems{} instances, with \nAlerts{} alerts.
+  A long scan fills dozens of windows with the same truth, so we keep at most 3 windows (first, middle, last) per instance and truth set: \nItems{} items.
+  The cap was decided on run time, before any LLM score was read.
+\end{itemize}
+
+\paragraph{Model input.}
+At the decision time $t$ (the end of the window), the model sees the Zeek conns of the instance that ended by $t$ ($\texttt{ts}+\texttt{duration} \le t$), with a binary \texttt{alert} flag, the uids of the window's alerts, and a network context.
+The context is an asset inventory: subnets, hosts, roles, services and sensors, with no attack scenario.
+The model never sees techniques, command lines, host logs, or anything derived from them.
+All input goes through one function, \texttt{item\_input()}.
+
+\paragraph{Split and scoring.}
+The split is by instance, so all windows of one attack fall on the same side.
+It covers all \nInstances{} instances (\nInstDev{} dev, \nInstTest{} test) and is fixed (seed 382): it is the first seed for which every technique seen in at least 2 instances has items on both sides, and test holds 25--35\% of the items.
+We report the exact-match rate and micro and macro F1 over (window, technique) pairs.
+At the incident level, the predicted set of an incident is the union of its window predictions, so a technique missed in one window and found in another counts as found.
+
+
+\begin{table}[t]
+\centering
+\caption{Items and instances per technique, and what the target alerts look like (read from the item texts).}
+\label{tab:techniques}
+\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\linewidth}{llrrrr>{\raggedright\arraybackslash}X}
+\toprule
+ & & \multicolumn{2}{c}{Dev} & \multicolumn{2}{c}{Test} & \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}
+ID & Name & Items & Inst. & Items & Inst. & Target alerts \\
+\midrule
+\tabinput{gen/techniques.tex}
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Statistics.}
+Tables~\ref{tab:size} and~\ref{tab:techniques} and Fig.~\ref{fig:distribution} describe the items.
+Three facts shape all results below.
+\begin{itemize}
+  \item \textbf{One technique dominates.} Network Service Discovery (\Tq{T1046}, nmap) is in \nWithScan{} of the \nItems{} items; \nRareDev{} of the \nTechniques{} techniques have 3 dev items or fewer.
+  \item \textbf{Window sizes differ by six orders of magnitude}: from one conn to \maxAlerts{} (Fig.~\ref{fig:distribution}).
+  \item \textbf{The label describes the command, not the flow.} The four large groups each have one fixed traffic pattern (last column of Table~\ref{tab:techniques}).
+  The same HTTP request to the metadata service 169.254.169.254 carries \Tq{T1082} in 56 items and \Tq{T1068}, \Tq{T1219} or \Tq{T1518} in one item each, depending on the command that sent it.
+\end{itemize}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig/distribution}
+\caption{Left: alerts per item; the large windows are nmap scans. Right: items per incident, after the cap.}
+\label{fig:distribution}
+\end{figure}
+
+% ===========================================================================
+\section{Baselines}
+\label{sec:baselines}
+
+\paragraph{Prepared input.}
+All methods read one prepared file, built only from \texttt{item\_input()}.
+For each item it holds a short text (1,100--2,850 prompt tokens, median 1,700, with the network context) and 52 numeric features.
+The text groups the alerts of the window by source and destination host, with host roles, ports, connection states, services, bytes, packets and the longest duration.
+Copies from several sensors count once.
+A second part summarizes the earlier alerts of the incident in the same way (Box~1).
+The features are counts and fractions of the same fields: protocols, states, ten common ports, services, host roles, and the number of earlier alerts.
+
+\begin{promptbox}[Box 1. Item text of a \Tq{T1082} window (aerien, dev); the network context comes before it in the prompt]
+\scriptsize\ttfamily
+Window: 2024-05-17 21:53:00 to +60 s (UTC). 1 alerted connection(s) ended in this window:\\
+- start (10.35.180.10) -> link-local (169.254.169.254): 1 conn(s); tcp dst ports: 80; states: SF 1; services: http 1; bytes sent 140, received 278; packets 10, max duration 1.4 s\\[2pt]
+No earlier alerts in this incident: this is its first alert window.
+\end{promptbox}
+
+\paragraph{Classic baselines.}
+\emph{Majority} predicts the most common dev truth (\Tq{T1046}) everywhere.
+\emph{Port vote} maps each (protocol, port) of a target alert to the techniques of at least half of its dev alerts.
+\emph{Decision trees} (one per technique, depth 5, as in per-technique flow classifiers), a \emph{random forest} (300 trees) and a \emph{$k$-NN} ($k=5$, standardized features) are multi-label models on the 52 features.
+They predict every technique with probability $\ge 0.5$, and the most probable one if none passes.
+All dev scores are out-of-fold: 5 folds grouped by incident, so no item is predicted by a model that saw its own incident.
+
+\paragraph{LLMs.}
+The \emph{zero-shot} prompt has a short system prompt (task, parent IDs only, ``most windows show exactly one technique'', JSON answer), then the network context and the item text.
+We call eight open-weight models through Ollama, locally (qwen3.8:27b, llama3.1:8b) or in the Ollama cloud, with temperature 0, seed 42 and a 16k-token context.
+Thinking is off for qwen3.8:27b and low for gpt-oss:120b; the other models use their default.
+Two retrieval variants add text to the same prompt, chosen by cosine similarity of qwen3-embedding:0.6b embeddings.
+\emph{ATT\&CK RAG} adds the 8 closest ATT\&CK v20.1 technique descriptions.
+\emph{Example RAG} adds the 5 closest labelled dev windows from \emph{other} incidents, with their truth.
+To see what the LLM adds to the examples, the \emph{example vote} gives each window the most common truth set of the same 5 examples, without an LLM (ties: the most similar example wins).
+Test windows get their examples from dev only.
+
+% ===========================================================================
+\section{Results}
+\label{sec:results}
+
+\begin{table}[t]
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\caption{Results on dev (\nItemsDev{} windows, \nIncDev{} incidents) and test (\nItemsTest{} windows, \nIncTest{} incidents). W: per window; I: per incident. Trained baselines are out-of-fold on dev. Bold: best per column. s/item: mean model time per dev window.}
+\label{tab:results}
+\begin{tabular}{lcccc ccc c}
+\toprule
+ & \multicolumn{4}{c}{Dev} & \multicolumn{3}{c}{Test} & \\
+\cmidrule(lr){2-5}\cmidrule(lr){6-8}
+Method & W micro F1 & W exact & W macro F1 & I micro F1 & W micro F1 & W macro F1 & I micro F1 & s/item \\
+\midrule
+\tabinput{gen/results.tex}
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{takeaway}
+\textbf{Main results.}
+(1) Zero-shot LLMs stay below the majority baseline, on dev and on test.
+Their errors come from the labelling conventions of the dataset, not from a failure to read the traffic (Section~\ref{sec:zeroshot}).
+(2) Five labelled examples in the prompt raise every LLM by \gainMin--\gainMax{} window micro F1 on dev, to the level of the supervised baselines but not above.
+A vote over the same examples, without an LLM, gets most of this gain (Section~\ref{sec:examples}).
+(3) Test gives the same order of methods (Section~\ref{sec:test}). No method finds the rare techniques.
+\end{takeaway}
+
+\subsection{Zero-shot LLMs read the traffic, but miss the labelling conventions}
+\label{sec:zeroshot}
+
+Figure~\ref{fig:pertech} shows the window F1 per technique, and Table~\ref{tab:answers} the answers of four LLMs on the large groups of dev windows.
+\begin{itemize}
+  \item \textbf{Scans are easy.} \Tq{T1046} reaches 0.76--0.88 F1 for all methods except the two trivial baselines and llama3.1:8b.
+  Zero-shot LLMs answer exactly \Tq{T1046} in \scanRightMin--\scanRightMax\% of the pure-scan windows.
+  \item \textbf{Three fixed traffic patterns make the gap.} The supervised models learn that a metadata request means \Tq{T1082}, an HTTP request to \texttt{meetingcam}:5000 means \Tq{T1125}, and ICMP to 8.8.8.8 means \Tq{T1016}.
+  These are the only technique of 57 of the \nItemsDev{} dev windows.
+  Zero-shot LLMs get almost none of the \Tq{T1082} windows and at most 64\% of the \Tq{T1125} windows.
+  \item \textbf{Rare techniques are not found.} \Tq{T1572}, \Tq{T1105}, \Tq{T1018}, \Tq{T1021} and the single-item techniques have F1 0 for almost all methods: their alerts are mostly one or two refused or unanswered TCP connections (Table~\ref{tab:techniques}).
+\end{itemize}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig/per_technique}
+\caption{Window F1 per technique on dev (support in brackets). From top: baselines without LLM; LLMs with 5 examples; zero-shot LLMs.}
+\label{fig:pertech}
+\end{figure}
+
+The \Tq{T1082} windows show the problem best.
+They are nearly identical: one HTTP request from \texttt{start} to 169.254.169.254 (Box~1).
+The zero-shot LLMs name the cloud metadata service in their reasons (all 38 windows for six models, 35 for gpt-oss:120b).
+But the label \Tq{T1082} (System Information Discovery) comes from the command that sent the request, which the flows do not show.
+Of the \nZero{} zero-shot models, \nZeroConsistent{} answer \Tq{T1552} (Unsecured Credentials) in all 38 windows: a consistent and defensible reading, but not the label.
+The other two are not consistent (different answers on the 38 windows: \metaAnswers), and some of their reasons give the wrong name for an ID (Box~2).
+The smaller groups behave the same way: for the camera's HTTP service (\Tq{T1125}), three of the four models in Table~\ref{tab:answers} answer \Tq{T1046}.
+
+\begin{badanswerbox}[Box 2. Zero-shot answers to identical \Tq{T1082} windows (the reason is quoted from the model)]
+\scriptsize
+\textbf{qwen3.8:27b}, \texttt{enchante-1715977380}: \Tq{T1542} -- ``\ldots{} to gather credentials or configuration data (Cloud Infrastructure Discovery).'' (\Tq{T1542} is Pre-OS Boot.)\\
+\textbf{gpt-oss:120b}, \texttt{chateau-1716000300}: \Tq{T1016} -- ``\ldots{} to discover network configuration and environment details.''\\
+\textbf{gpt-oss:120b}, \texttt{chateau-1716002040}: \Tq{T1619} -- ``\ldots{} indicating Cloud Service Discovery.'' (\Tq{T1619} is Cloud Storage Object Discovery.)
+\end{badanswerbox}
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Answers of the four LLMs that ran with and without examples, on the four large groups of dev windows whose truth is a single technique: share answered exactly right, and the most common other answer (count).}
+\label{tab:answers}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccccccc}
+\toprule
+\tabinput{gen/answers.tex}
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Labelled examples teach the conventions, with or without an LLM}
+\label{sec:examples}
+
+With 5 labelled dev examples in the prompt, every LLM gains \gainMin--\gainMax{} window micro F1 on dev (Table~\ref{tab:results}).
+Most of the gain is on the fixed patterns: exact answers on the \Tq{T1082} windows go from 0--3\% to 95--100\% (Table~\ref{tab:answers}).
+The best runs, deepseek-v4.1-flash (\res{deepseek-v4.1-flash-example_rag}{dev}{w}) and qwen3.8:27b (\res{qwen3.8_27b-example_rag}{dev}{w}), reach the $k$-NN (\res{ml-knn}{dev}{w}) and the random forest (\res{ml-forest}{dev}{w}), but do not beat them.
+On \nItemsDev{} windows from \nIncDev{} incidents, a difference of 0.02 is within noise.
+
+\textbf{The examples, not the LLM, do most of the work.}
+The example vote reaches \res{vote-k5}{dev}{w} without any model call.
+The LLMs give the vote's answer in \sameMin--\sameMax{} of the \nItemsDev{} windows.
+Where they differ, they fix \fixMin--\fixMax{} windows and break \breakMin--\breakMax{}, so the net gain over the vote is at most 0.05.
+The LLMs help most on the camera windows (\Tq{T1125}): three of the four LLMs reach 0.42--0.50 F1 there on dev, against \res{vote-k5}{dev}{T1125} for the vote.
+
+\textbf{More retrieved text does not help.}
+With $k=1$, 3 and 10 examples, the vote gets \res{vote-k1}{dev}{w}, \res{vote-k3}{dev}{w} and \res{vote-k10}{dev}{w}; qwen3.8:27b with 10 examples gets \res{qwen3.8_27b-example_rag_k10}{dev}{w} (\nErrorsKten{} prompts refused by the local server count as empty).
+ATT\&CK RAG changes qwen3.8:27b from \res{qwen3.8_27b-zeroshot}{dev}{w} to \res{qwen3.8_27b-attack_rag}{dev}{w}, with a lower macro F1: technique descriptions give general knowledge, not the dataset's conventions.
+Thinking does not help either: \res{qwen3.8_27b-zeroshot_think}{dev}{w}, at 22.5\,s per window.
+
+\subsection{Test results}
+\label{sec:test}
+
+We ran the test split once, for configurations fixed on dev.
+The order of methods is the same as on dev: random forest and $k$-NN $\ge$ LLMs with examples $>$ example vote $>$ trivial baselines $>$ zero-shot LLMs.
+The random forest is the best method (\res{ml-forest}{test}{w} window micro F1, \res{ml-forest}{test}{i} incident micro F1).
+LLMs with examples get \res{gpt-oss_120b-example_rag}{test}{w}--\res{gemma4_31b-example_rag}{test}{w}, and the example vote \res{vote-k5}{test}{w}.
+All zero-shot LLMs stay below Majority (\res{ml-majority}{test}{w}), with \res{mimo-v2.6-flash-zeroshot}{test}{w}--\res{gemma4_31b-zeroshot}{test}{w}.
+Majority is lower than on dev because test has fewer pure-scan windows (\pctScanTest\% against \pctScanDev\%).
+The macro F1 values differ more between dev and test, because most techniques have only 1--6 test windows; for example, the vote and the LLMs with examples find 1 of the 3 \Tq{T1572} windows, and the forest and $k$-NN none.
+
+\paragraph{Reliability and changes.}
+All runs in Table~\ref{tab:results} have no failed request; cloud runs are not fully deterministic.
+The input text was changed once, after the first runs: a target alert is now described by its most complete copy across sensors (110 of 239 texts changed; zero-shot scores moved by less than 0.01).
+Before the final runs, only the test scores of Majority and Port vote had been read.
+
+% ===========================================================================
+\section{Lessons, limitations and future work}
+\label{sec:lessons}
+
+\paragraph{Lessons learned.}
+\begin{itemize}
+  \item \textbf{Rules first.} Past-only input, one input function, a split by incident and the window cap removed the leakage of the earlier experiments.
+  \item \textbf{The benchmark mostly measures the labelling convention.} With perfect alerts, the question is how CasinoLimit labels the command behind a flow.
+  A method that sees dev labels learns it; a zero-shot method describes the activity but cannot guess the ID, so its score says little about ATT\&CK knowledge.
+  \item \textbf{Report simple baselines next to LLM pipelines.} A $k$-NN or a forest on 52 flow features matches or beats every LLM pipeline, and a vote over the retrieved examples gets most of the RAG gain.
+  \item \textbf{Report per technique.} \pctScanOrMeta\% of the items contain \Tq{T1046} or \Tq{T1082}, so the micro F1 is close to the score on these two. The macro F1 and Fig.~\ref{fig:pertech} show that no method solves the rare techniques.
+\end{itemize}
+
+\paragraph{Limitations.}
+\begin{itemize}
+  \item One dataset, one network and \nInstWithItems{} incidents. Test has \nItemsTest{} windows from \nIncTest{} incidents, and most techniques have 1--6 test windows. Each LLM ran once, with one prompt that was not tuned.
+  \item Five techniques occur in one instance only, so they are only in dev or only in test. Some teams played several instances, so one team can be in dev and in test.
+  \item CasinoLimit does not label most plain SSH logins between hosts, and some long SSH sessions carry a scan label. We kept these labels unchanged.
+\end{itemize}
+
+\paragraph{Future directions.}
+\begin{itemize}
+  \item \textbf{Examples as part of the task.} Since zero-shot scores measure mostly the convention, the benchmark could give labelled dev windows to every method by default.
+  \item \textbf{Scoring.} Macro F1 as the main metric would weight the rare techniques. A variant could also accept documented equivalent techniques for one traffic pattern (for example \Tq{T1552} for metadata requests).
+  Both change what the benchmark measures and need a decision first.
+  \item \textbf{Tools and data.} An agent that queries all visible conns, not only the alerts, may tell the rare techniques apart. A second dataset with flow-level labels would show whether the conclusions depend on CasinoLimit.
+\end{itemize}
+
+\footnotesize\setlength{\itemsep}{0pt}
+\bibliographystyle{ieeetr}
+\bibliography{references}
+
+\end{document}

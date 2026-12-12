@@ -1,0 +1,15 @@
+ & \multicolumn{2}{c}{\Tq{T1046} (87 windows)} & \multicolumn{2}{c}{\Tq{T1082} (38 windows)} & \multicolumn{2}{c}{\Tq{T1125} (11 windows)} & \multicolumn{2}{c}{\Tq{T1016} (8 windows)} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}
+Model & right & other answer & right & other answer & right & other answer & right & other answer \\
+\midrule
+\multicolumn{9}{l}{\emph{Zero-shot}} \\
+\quad gemma4:31b & 91\% & T1021 (7) & 0\% & T1552 (38) & 0\% & T1046 (11) & 75\% & T1071 (2) \\
+\quad deepseek-v4.1-flash & 77\% & T1210 (6) & 0\% & T1552 (38) & 64\% & T1046 (2) & 12\% & T1095 (5) \\
+\quad qwen3.8:27b & 83\% & T1041 (5) & 0\% & T1041 (21) & 0\% & T1046 (11) & 25\% & T1046 (5) \\
+\quad gpt-oss:120b & 82\% & T1071 (8) & 3\% & T1016 (14) & 0\% & T1046 (9) & 12\% & T1018 (4) \\
+\midrule
+\multicolumn{9}{l}{\emph{With 5 examples}} \\
+\quad deepseek-v4.1-flash & 92\% & T1125 (3) & 100\% & -- & 45\% & T1046 (6) & 75\% & T1018 (2) \\
+\quad qwen3.8:27b & 91\% & T1105 (3) & 100\% & -- & 45\% & T1046 (6) & 88\% & T1046 (1) \\
+\quad gemma4:31b & 90\% & T1125 (4) & 100\% & -- & 45\% & T1046 (5) & 75\% & T1102 (1) \\
+\quad gpt-oss:120b & 85\% & T1071 (3) & 95\% & T1046 (1) & 18\% & T1046 (8) & 62\% & T1046 (2) \\
