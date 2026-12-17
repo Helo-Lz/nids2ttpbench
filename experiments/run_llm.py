@@ -151,8 +151,8 @@ def build_prompts(items: list[dict], mode: str, k: int) -> dict[str, str]:
             scores = a_vec @ q_vec[index[r["item_id"]]]
             top = attack.iloc[np.argsort(-scores)[:k]]
             lines = [f"- {t.id} {t.name}: {t.description}" for t in top.itertuples()]
-            parts.insert(1, "ATT&CK techniques that may be relevant (retrieved by similarity; "
-                            "they can be wrong):\n" + "\n".join(lines))
+            parts.insert(1, "ATT&CK techniques that may be relevant (retrieved by similarity"
+                            "they can be wrong)."+"Sorted by decreasing similarity (first k) \n" + "\n".join(lines))
         if mode == "example_rag":
             examples = neighbours[r["item_id"]]
             lines = [f"Example {n + 1}:\n{e['text']}\nTrue techniques: {truth[e['item_id']]}"
@@ -198,7 +198,9 @@ def ask(model: str, url: str, key: str | None, prompt: str, think, num_ctx: int)
     content = out["message"].get("content", "")
     techniques = parse_techniques(content)
     techniques = sorted({m for t in techniques for m in TECHNIQUE_ID.findall(str(t))})
-    return {"techniques": techniques, "content": content, "seconds": time.time() - started,
+    return {"techniques": techniques, "content": content,
+            "thinking":out["message"].get("thinking"),
+            "seconds": time.time() - started,
             "started": started,
             "prompt_tokens": out.get("prompt_eval_count"), "output_tokens": out.get("eval_count")}
 
@@ -227,6 +229,8 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--limit", type=int, help="Only the first N items (smoke test)")
     parser.add_argument("--name", help="Run name; default model-mode-split")
+    parser.add_argument("--experiment", default=track.EXPERIMENT, help="MLflow experiment name")
+
     args = parser.parse_args()
 
     launch = track.snapshot()
@@ -297,7 +301,8 @@ def main() -> None:
               for i, r in done.items() if i in prompts]
     track.log_run(out, args.split, params={k: v for k, v in settings.items() if k not in ("system", "schema")}
                   | {"split": args.split, "workers": args.workers, "method": "llm"},
-                  tags={"settings_hash": settings_hash} | meta["snapshot"], traces=traces)
+                  tags={"settings_hash": settings_hash} | meta["snapshot"], traces=traces,
+                  experiment_name=args.experiment)
     print(f"{name}{partial}: errors {errors}, window micro F1 {result['micro']['f1']:.3f}, "
           f"exact {result['exact_match']:.3f}, macro F1 {result['macro_f1']:.3f}; "
           f"incident micro F1 {result['incident']['micro']['f1']:.3f}, "

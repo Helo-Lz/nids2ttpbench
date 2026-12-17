@@ -51,14 +51,15 @@ def metrics(result: dict) -> dict[str, float]:
     return out
 
 
-def log_run(run_dir: Path, split: str, params: dict, tags: dict, traces: list[dict] | None = None) -> None:
+def log_run(run_dir: Path, split: str, params: dict, tags: dict, traces: list[dict] | None = None,
+            experiment_name:str= EXPERIMENT) -> None:
     """Log or update the MLflow run of `run_dir`.
 
     `traces`: dicts with `item_id, messages, model, started (epoch s or None), seconds` and the
     response fields. Items already traced for this run are skipped.
     """
     mlflow.set_tracking_uri(TRACKING_URI)
-    experiment = mlflow.set_experiment(EXPERIMENT)
+    experiment = mlflow.set_experiment(experiment_name)
     id_file, traced_file = run_dir / "mlflow_run_id.txt", run_dir / "mlflow_traced.txt"
     run_id = id_file.read_text().strip() if id_file.exists() else None
     traced = set(traced_file.read_text().split()) if traced_file.exists() else set()
@@ -94,7 +95,7 @@ def log_trace(t: dict, experiment_id: str) -> None:
         attributes={"model": t["model"], "item_id": t["item_id"], "synthetic_start": str(synthetic)},
         experiment_id=experiment_id, start_time_ns=start_ns)
     span.set_outputs({"content": t.get("content"), "techniques": t.get("techniques"),
-                      "error": t.get("error")})
+                      "thinking": t.get("thinking"),"error": t.get("error")})
     span.set_attributes({"prompt_tokens": t.get("prompt_tokens"), "output_tokens": t.get("output_tokens"),
                          "truth": t.get("truth")})
     span.end(end_time_ns=start_ns + int(t["seconds"] * 1e9))
